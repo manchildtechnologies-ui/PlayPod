@@ -8,6 +8,8 @@
 #include <cstdint>
 
 namespace oui {
+// The most widgets an app can make; past it, adding one fails.
+constexpr unsigned widget_limit=384;
 
 struct Color { float r=1,g=1,b=1,a=1; };
 struct Rect { float x=0,y=0,w=0,h=0; };

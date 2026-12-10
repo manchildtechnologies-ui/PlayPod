@@ -78,3 +78,6 @@ int smb2_pread(struct smb2_context *ctx, struct smb2fh *fh, uint8_t *buf, uint32
 int smb2_fstat(struct smb2_context *ctx, struct smb2fh *fh, struct smb2_stat_64 *st) {
     (void)ctx; (void)fh; (void)st; return -1;
 }
+
+int smb2_get_nterror(struct smb2_context *ctx) { (void)ctx; return 0; }
+const char *smb2_get_error(struct smb2_context *ctx) { (void)ctx; return ""; }

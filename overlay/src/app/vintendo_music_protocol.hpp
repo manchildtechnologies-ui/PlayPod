@@ -26,7 +26,7 @@ enum class Operation : std::uint16_t {
     Status = 1, Play, Pause, TogglePlayback, Next, Previous, SetVolume,
     SetShuffle, SetRepeat, Seek, RefreshLibrary, BrowseArtists, BrowseAlbums,
     BrowsePlaylists, BrowseTracks, PlayTrack, BrowseFolders,
-    WeatherStatus, WeatherSetZip
+    WeatherStatus, WeatherSetZip, GetShare, SaveShare
 };
 enum class ItemKind : std::uint8_t { Track = 0, Folder = 1 };
 enum class Playback : std::uint8_t { Unavailable, Stopped, Loading, Playing, Paused, Error };
@@ -138,6 +138,22 @@ struct WeatherStatus {
     char hourly_temperature[6][16]{};
     char error[96]{};
 };
+
+// Network share settings. GetShare takes an ordinary Request, SaveShare takes
+// this struct, and both answer with it. The saved password is never sent back:
+// has_password says there is one, and keep_password on save leaves it alone.
+enum class ShareState : std::uint8_t { Idle, Connecting, Connected, Failed };
+struct ShareSettings {
+    std::uint8_t enabled = 0;
+    std::uint8_t has_password = 0;
+    std::uint8_t keep_password = 0;
+    ShareState state = ShareState::Idle;
+    char host[64]{};
+    char share[80]{};
+    char user[80]{};
+    char password[128]{};
+    char message[112]{};
+};
 #pragma pack(pop)
 
 inline bool valid(const Header& h, Kind expected, std::uint32_t id) {
@@ -160,6 +176,7 @@ static_assert(std::is_trivially_copyable_v<Status>);
 static_assert(sizeof(Header) == 20);
 static_assert(sizeof(Status) == 956);
 static_assert(sizeof(Status) <= max_payload);
+static_assert(sizeof(ShareSettings) <= max_payload);
 static_assert(sizeof(WeatherStatus) <= max_payload);
 static_assert(sizeof(Page) <= max_payload);
 

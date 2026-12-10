@@ -30,6 +30,7 @@ struct Fixture {
     std::uint32_t last_value = 0;
     char last_query[256]{};
     unsigned fail_browse = 0;
+    ipc::ShareSettings saved{};
 };
 
 static int exchange(void* opaque, const ipc::Header& request, const void* input, void* output,
@@ -38,7 +39,7 @@ static int exchange(void* opaque, const ipc::Header& request, const void* input,
     fixture.last_operation = request.operation;
     const auto* request_payload=static_cast<const ipc::Request*>(input);
     fixture.last_value=request_payload?request_payload->value:0;
-    if(request_payload)std::snprintf(fixture.last_query,sizeof fixture.last_query,"%s",request_payload->query);
+    if(request_payload&&request.payload_size==sizeof(ipc::Request))std::snprintf(fixture.last_query,sizeof fixture.last_query,"%s",request_payload->query);
     response->kind = ipc::Kind::Response;
     response->operation = request.operation;
     response->request_id = request.request_id;
@@ -75,6 +76,18 @@ static int exchange(void* opaque, const ipc::Header& request, const void* input,
         assert(capacity >= sizeof page);
         std::memcpy(output, &page, sizeof page);
         return static_cast<int>(sizeof page);
+    }
+    if (request.operation == static_cast<unsigned>(ipc::Operation::GetShare) ||
+        request.operation == static_cast<unsigned>(ipc::Operation::SaveShare)) {
+        if (request.operation == static_cast<unsigned>(ipc::Operation::SaveShare)) {
+            assert(request.payload_size == sizeof(ipc::ShareSettings));
+            fixture.saved = *static_cast<const ipc::ShareSettings*>(input);
+        }
+        ipc::ShareSettings reply = fixture.saved;
+        reply.has_password = reply.password[0] != 0;
+        for (char& c : reply.password) c = 0;
+        std::memcpy(output, &reply, sizeof reply);
+        return static_cast<int>(sizeof reply);
     }
     assert(false && "unexpected VMT1 operation");
     return -1;
@@ -114,7 +127,7 @@ int main() {
     ProviderCardSnapshot snapshot{};
     assert(adapter.snapshot(snapshot));
     // Player order matches the card: lyrics, transport, then the settings rows.
-    assert(snapshot.control_count == 12);
+    assert(snapshot.control_count == 13);
     assert(std::strcmp(snapshot.controls[11].id, "phone") == 0);
     assert(std::strcmp(snapshot.controls[0].id, "lyrics") == 0);
     assert(std::strcmp(snapshot.controls[3].id, "playback") == 0);
@@ -170,7 +183,8 @@ int main() {
     std::snprintf(back.control_id, sizeof back.control_id, "back");
     assert(adapter.execute(back, result));
     assert(adapter.snapshot(snapshot));
-    assert(snapshot.control_count == 12);
+    assert(snapshot.control_count == 13);
+    assert(std::strcmp(snapshot.controls[12].id, "settings") == 0);
     assert(std::strcmp(snapshot.controls[0].id, "lyrics") == 0);
     assert(std::strcmp(snapshot.controls[9].id, "browse-smb") == 0);
 
@@ -183,6 +197,19 @@ int main() {
     assert(adapter.consume_selection_hint() == -1);
     assert(adapter.snapshot(snapshot));
     assert(std::strcmp(snapshot.controls[0].id, "lyrics") == 0);
+
+    // Settings: save, then read back without the password.
+    ipc::ShareSettings draft{}, seen{};
+    draft.enabled = 1;
+    std::snprintf(draft.host, sizeof draft.host, "nas");
+    std::snprintf(draft.password, sizeof draft.password, "secret");
+    adapter.share_save(draft);
+    assert(adapter.share_settings(seen) && seen.state == ipc::ShareState::Connecting);
+    adapter.update(5000);
+    assert(!std::strcmp(fixture.saved.password, "secret"));
+    assert(adapter.share_settings(seen));
+    assert(seen.has_password && !seen.password[0] && !std::strcmp(seen.host, "nas"));
+    assert(!adapter.share_off());
 
     std::puts("Music browser back-to-player regression passed");
     return 0;

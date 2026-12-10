@@ -145,9 +145,8 @@ char last_text[text_limit]{};                // UI thread only
 char last_chat[chat_limit]{};                // UI thread only
 float ui_screen_w=1920,ui_screen_h=1080;     // UI thread only
 struct WidgetSlot{std::uint32_t handle=0,asset=0,texture=0,pixels=0;std::size_t pixel_bytes=0;std::uint32_t texture_width=0,texture_height=0,texture_alt=0,asset_alt=0;bool double_buffer_active=false;std::uint32_t retired_assets[8]{};std::uint32_t retired_textures[4]{};std::uint8_t retired_asset_count=0,retired_texture_count=0;bool label=false;char path[200]{};};
-// Bounded pool: Discord UI uses 209 widgets including the button recorder.
-// 224 slots cost about 38 KB plus at most 448 pinned handles.
-constexpr std::uint32_t widget_limit=224;
+// Bounded pool. tests/music_settings.cpp checks that the card fits.
+constexpr std::uint32_t widget_limit=oui::widget_limit;
 WidgetSlot widget_slots[widget_limit];       // UI thread only, app-facing ids
 static_assert(std::atomic<Update>::is_always_lock_free&&std::atomic<PadCall>::is_always_lock_free&&
     std::atomic<ShareCall>::is_always_lock_free&&std::atomic<std::uint64_t>::is_always_lock_free);

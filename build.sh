@@ -9,8 +9,8 @@ export PS5_PAYLOAD_SDK
 CC="$PS5_PAYLOAD_SDK/bin/prospero-clang"
 VERSION=$(cat VERSION)
 OUT=dist/PlayPod-$VERSION
-rm -rf build "$OUT" "$OUT.zip"
-mkdir -p build "$OUT/data/playpod" "$OUT/data/vintendo-native-ui/music/assets" "$OUT/data/vintendo-music"
+rm -rf build "$OUT" "$OUT.zip" dist/playpod.elf
+mkdir -p build "$OUT"
 
 python3 player/tools/make_phone_page.py
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -D_DEFAULT_SOURCE -D__PROSPERO__ -I"$LIBSMB2_DIR/include" \
@@ -22,11 +22,17 @@ python3 player/tools/make_phone_page.py
 python3 player/tests/verify_thread_stack_frames.py build
 make -C overlay
 
-cp build/vintendo-musicd.elf overlay/build/vintendo-shellui-service.elf "$OUT/data/playpod/"
-cp overlay/assets/music/*.png "$OUT/data/vintendo-native-ui/music/assets/"
-cp music.conf.example "$OUT/data/vintendo-music/"
-cp README.md CHANGELOG.md LICENSE NOTICE.md start-playpod.py "$OUT/"
+# One file for the PS5, carrying the player, the card and its pictures.
+set -- /user/data/playpod/vintendo-musicd.elf=build/vintendo-musicd.elf \
+  /user/data/playpod/vintendo-shellui-service.elf=overlay/build/vintendo-shellui-service.elf
+for picture in overlay/assets/music/*.png; do
+  set -- "$@" "/user/data/vintendo-native-ui/music/assets/$(basename "$picture")=$picture"
+done
+python3 launcher/make_bundle.py build "$@"
+"$CC" -O2 -Wall -Wextra -Werror -Ibuild launcher/playpod.c build/bundle.S -o dist/playpod.elf
+
+cp dist/playpod.elf README.md CHANGELOG.md LICENSE NOTICE.md music.conf.example "$OUT/"
 cp third_party/libsmb2/LICENCE-LGPL-2.1.txt "$OUT/"
 (cd "$OUT" && find . -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
 python3 -c 'import shutil,sys; shutil.make_archive(sys.argv[1],"zip","dist",sys.argv[2])' "$OUT" "PlayPod-$VERSION"
-(cd dist && sha256sum "PlayPod-$VERSION.zip" | tee "PlayPod-$VERSION.zip.sha256")
+(cd dist && sha256sum "PlayPod-$VERSION.zip" | tee "PlayPod-$VERSION.zip.sha256"; sha256sum playpod.elf)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-beta.2
+
+- Settings in the player: set up your network share on the PS5, with your controller
+- One file, `playpod.elf`, installs and starts everything. A computer and FTP are no longer needed
+- An address that doesn't answer no longer makes the player stall
+
 ## 1.0.0-beta.1
 
 First public release.

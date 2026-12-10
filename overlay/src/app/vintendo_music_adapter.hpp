@@ -198,7 +198,48 @@ public:
 
     bool transport_ready() const { return transport_.exchange != nullptr; }
 
+    // Network share settings (see music_settings.hpp).
+    void share_watch(bool on) { lock(); share_watch_ = on; share_next_ms_ = 0; unlock(); }
+    void share_save(const music::ipc::ShareSettings& draft) {
+        lock(); share_draft_ = draft; share_save_pending_ = true;
+        share_.state = music::ipc::ShareState::Connecting;
+        std::snprintf(share_.message, sizeof share_.message, "Connecting...");
+        unlock();
+    }
+    // False until the service has answered.
+    bool share_settings(music::ipc::ShareSettings& out) const {
+        lock(); out = share_; const bool ready = share_loaded_; unlock(); return ready;
+    }
+    bool share_off() const { lock(); const bool off = share_loaded_ && !share_.enabled; unlock(); return off; }
+
     void update(std::uint64_t now_ms) {
+        lock();
+        const bool saving = share_save_pending_;
+        const bool reading = !saving && (share_watch_ || (!share_loaded_ && status_.playback != music::ipc::Playback::Unavailable)) && now_ms >= share_next_ms_;
+        music::ipc::ShareSettings share{};
+        if (saving) { share = share_draft_; share_draft_ = music::ipc::ShareSettings{}; share_save_pending_ = false; }
+        if (saving || reading) share_next_ms_ = now_ms + 500;
+        unlock();
+        if (saving || reading) {
+            music::ipc::Header response{};
+            music::ipc::ShareSettings reply{};
+            const music::ipc::Request ask{};
+            const int bytes = saving
+                ? transact(music::ipc::Operation::SaveShare, &share, sizeof share, &reply, sizeof reply, response)
+                : transact(music::ipc::Operation::GetShare, &ask, sizeof ask, &reply, sizeof reply, response);
+            const bool ok = bytes == static_cast<int>(sizeof reply);
+            reply.message[sizeof reply.message - 1] = reply.host[sizeof reply.host - 1] = 0;
+            reply.share[sizeof reply.share - 1] = reply.user[sizeof reply.user - 1] = 0;
+            lock();
+            if (ok && !share_save_pending_) { share_ = reply; share_loaded_ = true; }
+            else if (saving) {
+                share_.state = music::ipc::ShareState::Failed;
+                std::snprintf(share_.message, sizeof share_.message, "The player didn't answer. Try again.");
+            }
+            unlock();
+            changed_.store(true, std::memory_order_release);
+            if (saving) return;
+        }
         music::ipc::Operation queued_operation{};
         music::ipc::Request queued_payload{};
         bool have_command = false;
@@ -661,7 +702,7 @@ public:
                 active_folder_[0]?"Up one folder":"Back to player");
             std::snprintf(out.controls[0].value_text,sizeof out.controls[0].value_text,"%s",
                 browse_waiting_?"Loading…":
-                browse_failed_?"Music share didn't answer. Go back and try again.":"No folders or tracks here");
+                browse_failed_?"Music share didn't answer. Check Settings, or try again.":"No folders or tracks here");
             letter_control(out.controls[1]);
         } else if(library_home){
             static constexpr const char* labels[]{"SMB folders","Tracks","Artists","Albums","Playlists","Refresh library"};
@@ -682,7 +723,7 @@ public:
             // Player, in screen order: 0 Lyrics (header), 1-5 transport
             // (shuffle, previous, play/pause, next, repeat), 6-10 settings rows
             // (volume, repeat, shuffle, SMB folders, other library views), 11 Phone
-            // (header; the hub shows its QR code).
+            // (header; the hub shows its QR code), 12 Settings (header).
             auto& lyrics=out.controls[0];
             set(lyrics,ControlKind::Toggle,"lyrics","Lyrics");std::snprintf(lyrics.icon,sizeof lyrics.icon,"LYR");
             lyrics.enabled=true;
@@ -724,7 +765,9 @@ public:
             views.selected=view_selection_<5?view_selection_:2;
             auto& phone=out.controls[11];
             set(phone,ControlKind::Button,"phone","Phone");phone.enabled=true;
-            out.control_count=12;
+            auto& settings=out.controls[12];
+            set(settings,ControlKind::Button,"settings","Settings");settings.enabled=true;
+            out.control_count=13;
         }
         return true;
     }
@@ -765,6 +808,10 @@ private:
     void unlock() const { lock_.clear(std::memory_order_release); }
     int transact(music::ipc::Operation op, const music::ipc::Request& payload,
                  void* output, std::size_t cap, music::ipc::Header& response) {
+        return transact(op, &payload, sizeof payload, output, cap, response);
+    }
+    int transact(music::ipc::Operation op, const void* payload, std::size_t payload_size,
+                 void* output, std::size_t cap, music::ipc::Header& response) {
         if (!transport_.exchange || !output || !cap || cap > music::ipc::max_payload) {
             music_diag::log(true, static_cast<std::uint16_t>(op), music_diag::Stage::Args,
                             -1100, 0, 0, 0, 0, request_id_);
@@ -774,8 +821,8 @@ private:
         request.kind = music::ipc::Kind::Request;
         request.operation = static_cast<std::uint16_t>(op);
         request.request_id = ++request_id_;
-        request.payload_size = sizeof payload;
-        return transport_.exchange(transport_.context, request, &payload, output, cap, &response);
+        request.payload_size = static_cast<std::uint32_t>(payload_size);
+        return transport_.exchange(transport_.context, request, payload, output, cap, &response);
     }
     MusicTransport transport_{};
     music::ipc::Status status_{};
@@ -802,6 +849,9 @@ private:
     music::ipc::Request pending_payload_{};
     music::ipc::Page page_{};
     char last_command_[96]{};
+    music::ipc::ShareSettings share_{}, share_draft_{};
+    bool share_watch_ = false, share_loaded_ = false, share_save_pending_ = false;
+    std::uint64_t share_next_ms_ = 0;
     bool command_pending_ = false;
     mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
     std::uint32_t request_id_ = 0;

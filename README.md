@@ -20,6 +20,7 @@ Play Pod is a music player for jailbroken PS5 consoles. It streams music from a 
 - **Cover art** from the song file or its folder, and picture thumbnails for folders.
 - **Live spectrum visualizer.**
 - **Time-synced lyrics:** press R1 and the cover flips over to show them. They come from an `.lrc` file next to the song, or from [LRCLIB](https://lrclib.net).
+- **Set up from the couch:** enter your network share's details with the controller.
 - **Made for large libraries:** jump to any letter, or page through the list with L1 and R1.
 
 ### On your phone
@@ -44,35 +45,27 @@ Play Pod is a music player for jailbroken PS5 consoles. It streams music from a 
 
 ## Install
 
-You need:
-- a jailbroken PS5 with an **ELF loader on port 9021** and an **FTP server** running
-- a computer with **Python 3** on the same network
+You need a jailbroken PS5 with an **ELF loader on port 9021**.
 
-1. Download `PlayPod-1.0.0-beta.1.zip` from this repository's Releases page and unzip it.
-2. In `data/vintendo-music`, copy `music.conf.example` to `music.conf`. Edit it with your share's details. To play only from the PS5 or USB, skip this step.
-3. With FTP, copy the folders inside `data` into `/user/data` on the PS5.
-4. Start it, using your PS5's IP address:
+1. Download **`playpod.elf`** from this repository's Releases page.
+2. Put it wherever your payload launcher looks for payloads on the PS5, and launch it there. You can also send it from a PC to port 9021 at your PS5's IP address (like `192.x.x.x`) with any payload sender.
+3. When the PS5 says **Play Pod is ready**, hold **L3 + R3**.
 
-   ```
-   python3 start-playpod.py 192.168.1.20
-   ```
+Launch `playpod.elf` again whenever the PS5 restarts. If your payload launcher can start payloads automatically, add it there. To update, restart the PS5 and launch the new version.
 
-5. On the PS5, hold **L3 + R3**. Choose **SMB folders** to browse your share.
+### Connect to your music
 
-Run step 4 again whenever the PS5 restarts. To update, restart the PS5, copy the new files over and run step 4.
+Open Play Pod, press **Up** to the top row, then **Left** twice to **Settings**, and press **Cross**. Fill these in with your controller, then choose **Save and connect**:
 
-### Network share settings
-
-| Setting | What it is |
+| Setting | What to enter |
 | --- | --- |
-| `smb` | `1` to use a network share |
-| `server_ip` | The IP address of the PC or NAS |
-| `server` | Its name, used only if `server_ip` is blank |
-| `share` | The share's name |
-| `username`, `password` | Your sign-in for the share. `Guest` with no password works if the share allows it |
-| `smb_browse_root` | Optional: only show this folder |
+| **PC or NAS address** | Its IP address, like `192.x.x.x` |
+| **Shared folder name** | The name it's shared under, like `music` |
+| **User name**, **Password** | Your sign-in for the PC or NAS. `Guest` with no password works if the share allows it |
 
-The password is stored as plain text on the PS5. A read-only account made just for music is safest. Play Pod only reads from the share.
+Play Pod tells you whether it connected. The password is stored as plain text on the PS5, so an account made just for music is safest. Play Pod only reads from the share.
+
+You can also edit `/user/data/vintendo-music/music.conf` on the PS5. See [music.conf.example](music.conf.example).
 
 ### Music on the PS5 or USB
 
@@ -111,6 +104,7 @@ PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk LIBSMB2_DIR=/path/to/libsmb2 OPENSSL_DI
 | --- | --- |
 | `player/` | The music service: library, decoding, lyrics and phone remote |
 | `overlay/` | The card, and the loader that runs it inside the PS5 system UI |
+| `launcher/` | `playpod.elf`, which installs and starts both |
 | `src/` | Code shared by both |
 | `third_party/` | Audio decoders and libsmb2 headers |
 

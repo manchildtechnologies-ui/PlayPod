@@ -2,6 +2,7 @@
 // Vintendo Native UI production overlay: standalone SMB music player.
 #include "card_registry.hpp"
 #include "card_renderer.hpp"
+#include "music_settings.hpp"
 #include "vintendo_music_provider.hpp"
 #include <atomic>
 #include <cmath>
@@ -18,6 +19,7 @@ using vintendo::providers::ProviderCommandResult;
 vintendo::providers::VintendoMusicProvider music_provider;
 vintendo::providers::CardRegistry card_registry;
 ui::CardWidgets widgets{};
+ui::settings::Panel settings_panel{};
 vintendo::providers::ProviderCardSnapshot model{};
 oui::Rect layout_bounds{};
 unsigned selected=ui::SlotPlay;   // focused control
@@ -89,12 +91,30 @@ void open_phone_panel(Builder& b){
     ui::show_phone_panel(b,widgets,true,address,picture);
 }
 
+void sync_settings(Builder& b){
+    vintendo::music::ipc::ShareSettings saved{};
+    const bool answered=music_provider.client.share_settings(saved);
+    if(answered&&!settings_panel.loaded)ui::settings::load(settings_panel,saved);
+    ui::settings::render(b,settings_panel,saved,answered,palette);
+}
+// The artwork is added after the panel was built, so it would show through.
+void open_settings(Builder& b){
+    ui::settings::open(settings_panel);music_provider.client.share_watch(true);
+    if(widgets.artwork)b.set_visible(widgets.artwork,false);
+    sync_settings(b);
+}
+void close_settings(Builder& b){
+    ui::settings::close(settings_panel);music_provider.client.share_watch(false);
+    sync_settings(b);refresh(b);
+}
+
 // × on the focused control.
 void press(Builder& b){
     if(selected>=model.control_count)return;
     const auto& c=model.controls[selected];
     if(!std::strcmp(c.id,"lyrics")){ui::flip_cover(widgets);refresh(b);return;}
     if(!std::strcmp(c.id,"phone")){open_phone_panel(b);return;}
+    if(!std::strcmp(c.id,"settings")||(!std::strcmp(c.id,"browse-smb")&&music_provider.client.share_off())){open_settings(b);return;}
     if(!std::strcmp(c.id,"repeat")){(void)run("repeat",static_cast<std::uint8_t>((c.selected+1)%3),false);refresh(b);return;}
     if(!std::strcmp(c.id,"shuffle")){(void)run("shuffle",0,!c.checked);refresh(b);return;}
     if(!std::strcmp(c.id,"volume"))return;
@@ -113,8 +133,11 @@ void player_horizontal(int direction,Builder& b){
             selected=transport_column=static_cast<unsigned>(next);
         refresh(b);return;
     }
-    if(selected==ui::SlotLyrics||selected==ui::SlotPhone){
-        selected=direction<0?ui::SlotPhone:ui::SlotLyrics;refresh(b);return;
+    if(selected==ui::SlotLyrics||selected==ui::SlotPhone||selected==ui::SlotSettings){
+        // Left to right: Settings, Phone, Lyrics.
+        selected=direction<0?(selected==ui::SlotLyrics?ui::SlotPhone:ui::SlotSettings):
+            (selected==ui::SlotSettings?ui::SlotPhone:ui::SlotLyrics);
+        refresh(b);return;
     }
     const auto& c=model.controls[selected];
     if(selected==ui::SlotVolume){
@@ -128,9 +151,9 @@ void player_horizontal(int direction,Builder& b){
     }
     refresh(b);
 }
-// ↑/↓ in the player: header (Phone, Lyrics) -> transport -> volume -> repeat -> shuffle -> folders -> views.
+// ↑/↓ in the player: header (Settings, Phone, Lyrics) -> transport -> volume -> repeat -> shuffle -> folders -> views.
 void player_vertical(int direction){
-    unsigned line=selected==ui::SlotLyrics||selected==ui::SlotPhone?0:selected<=ui::SlotRepeat?1:selected-ui::SlotVolume+2;
+    unsigned line=selected==ui::SlotLyrics||selected>=ui::SlotPhone?0:selected<=ui::SlotRepeat?1:selected-ui::SlotVolume+2;
     const int target=static_cast<int>(line)+direction;
     if(target<0||target>6)return;
     line=static_cast<unsigned>(target);
@@ -210,7 +233,7 @@ void on_audio_pcm(const std::int16_t* pcm,unsigned frames){
 void reset(){
     card_registry.stop_all();
     while(card_registry.size())(void)card_registry.remove(card_registry.at(0)->id);
-    model={};widgets={};selected=player_selected=transport_column=ui::SlotPlay;shown=false;
+    model={};widgets={};settings_panel={};selected=player_selected=transport_column=ui::SlotPlay;shown=false;
     for(auto& band:audio_spectrum)band.store(0,std::memory_order_relaxed);
     for(auto& level:visualizer_level)level=0.0f;
     card_dirty.store(true,std::memory_order_release);
@@ -223,6 +246,8 @@ bool build(Builder& b){
     layout_bounds={x,y,w,h};
     if(!card_registry.snapshot("vintendo-music",model))fallback_model();
     if(!ui::build_provider_card(b,model,{x,y,w,h},widgets,palette))return false;
+    if(!ui::settings::build(b,{x,y,w,h},settings_panel,palette))return false;
+    sync_settings(b); // hidden
     b.set_visible(nullptr,false);
     return true;
 }
@@ -230,6 +255,7 @@ bool build(Builder& b){
 void on_gesture(Gesture g,Builder& b){
     shown=g==Gesture::ForcedClose?false:!shown;
     if(widgets.phone_open)ui::show_phone_panel(b,widgets,false);
+    if(settings_panel.open)close_settings(b);
     b.set_capture(shown);b.set_visible(nullptr,shown);
     if(shown){card_dirty.store(true,std::memory_order_release);sync_card(b);}
 }
@@ -237,6 +263,7 @@ void on_text(const char*,Builder&){}
 void on_chat(const char*,Builder&){}
 void on_tick(std::uint64_t,Builder& b){
     if(!shown)return;
+    if(settings_panel.open){if(card_dirty.exchange(false,std::memory_order_acq_rel)&&!settings_panel.keyboard)sync_settings(b);return;}
     if(ui::step_cover_flip(b,widgets,model.artwork.uri[0]!=0))return;
     if(card_dirty.exchange(false,std::memory_order_acq_rel))sync_card(b);
     sync_visualizer(b);
@@ -260,6 +287,12 @@ void shutdown(){shown=false;}
 // Lists:  ↑/↓ rows (paging past the ends), ←/→ letter or page, L1/R1 page, × open, ○ back.
 // □ always returns to the player (from a list, or from the lyrics side).
 void on_pad(std::uint32_t down,float,float,Builder& b){
+    if(settings_panel.open){
+        const auto action=ui::settings::pad(settings_panel,down,(down&kPadRepeat)!=0,(down&kPadBack)!=0);
+        if(action==ui::settings::Action::Close){close_settings(b);return;}
+        if(action==ui::settings::Action::Save)music_provider.client.share_save(ui::settings::draft(settings_panel));
+        sync_settings(b);return;
+    }
     if(widgets.phone_open){
         if(!(down&kPadRepeat)&&(down&(kPadBack|kCross|kSquare)))ui::show_phone_panel(b,widgets,false);
         return;

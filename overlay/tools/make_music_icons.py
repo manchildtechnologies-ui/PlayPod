@@ -104,6 +104,8 @@ ICONS = {
     "lyrics": [outline_rect(12, 18, 104, 74, 16, 9), tri((30, 86), (30, 114), (58, 86)),
                rect(32, 38, 64, 9, 4), rect(32, 59, 44, 9, 4)],
     "phone": [outline_rect(34, 8, 60, 112, 14, 9), rect(54, 98, 20, 8, 4)],
+    "settings": [arc(64, 64, 18, 40, -180, 180)] + [line(64 + 36 * math.cos(a), 64 + 36 * math.sin(a), 64 + 54 * math.cos(a), 64 + 54 * math.sin(a), 18)
+                 for a in (math.pi * k / 4 for k in range(8))],
     "artist": [circle(64, 42, 24), rect(22, 76, 84, 44, 26)],
     "album": [arc(64, 64, 16, 52, -180, 180), circle(64, 64, 6)],
     "playlist": [rect(12, 24, 72, 11, 5), rect(12, 50, 72, 11, 5), rect(12, 76, 46, 11, 5),

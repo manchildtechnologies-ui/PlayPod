@@ -33,10 +33,10 @@ struct Palette {
 };
 
 inline constexpr const char* music_assets="/user/data/vintendo-native-ui/music/assets/";
-inline constexpr unsigned kPlayerControls=12,kTransport=5,kSettings=5,kBrowserRows=7,kFlipFrames=12;
+inline constexpr unsigned kPlayerControls=13,kTransport=5,kSettings=5,kBrowserRows=7,kFlipFrames=12;
 // Player control order (see VintendoMusicClient::snapshot).
 enum PlayerSlot : unsigned { SlotLyrics=0,SlotShuffle,SlotPrevious,SlotPlay,SlotNext,SlotRepeat,
-    SlotVolume,SlotRepeatRow,SlotShuffleRow,SlotFolders,SlotViews,SlotPhone };
+    SlotVolume,SlotRepeatRow,SlotShuffleRow,SlotFolders,SlotViews,SlotPhone,SlotSettings };
 
 struct CardWidgets {
     oui::Rect bounds{};
@@ -46,6 +46,7 @@ struct CardWidgets {
     oui::Rect lyrics_button{};
     // Phone remote: header button and its QR panel.
     void* phone_bg=nullptr;void* phone_ring=nullptr;void* phone_icon=nullptr;void* phone_text=nullptr;oui::Rect phone_button{};
+    void* settings_bg=nullptr;void* settings_ring=nullptr;void* settings_icon=nullptr;void* settings_text=nullptr;oui::Rect settings_button{};
     void* modal_bg=nullptr;void* modal_ring=nullptr;void* modal_qr=nullptr;void* modal_layer=nullptr;
     void* modal_title=nullptr;void* modal_help=nullptr;void* modal_address=nullptr;void* modal_note=nullptr;void* modal_close=nullptr;
     bool phone_open=false;
@@ -149,6 +150,10 @@ inline bool build_provider_card(oui::Builder& b,const providers::ProviderCardSna
     out.phone_bg=add_shape(b,out.phone_button,"pill-126",p.surface);
     out.phone_ring=add_shape(b,out.phone_button,"pill-126-ring",p.accent);
     out.phone_icon=add_icon(b,{out.phone_button.x+18,out.phone_button.y+10,22,22},"phone",p.muted);
+    out.settings_button=at(W-436,14,126,42);
+    out.settings_bg=add_shape(b,out.settings_button,"pill-126",p.surface);
+    out.settings_ring=add_shape(b,out.settings_button,"pill-126-ring",p.accent);
+    out.settings_icon=add_icon(b,{out.settings_button.x+16,out.settings_button.y+10,22,22},"settings",p.muted);
 
     // Now playing.
     out.art_bounds=at(40,84,268,260);
@@ -283,9 +288,10 @@ inline bool build_provider_card(oui::Builder& b,const providers::ProviderCardSna
         void* l=b.add_label(out.text_layer,rel(out,r),"");
         if(l)b.set_text_style(l,size,weight,color,align);return l;
     };
-    out.breadcrumb=label(at(66,20,W-400,26),15,1,{0.50f,0.68f,1.0f,1.0f},0);
+    out.breadcrumb=label(at(66,20,W-520,26),15,1,{0.50f,0.68f,1.0f,1.0f},0);
     out.lyrics_text=label({out.lyrics_button.x+46,out.lyrics_button.y+7,74,28},15,1,p.text,0);
     out.phone_text=label({out.phone_button.x+46,out.phone_button.y+7,74,28},15,1,p.text,0);
+    out.settings_text=label({out.settings_button.x+44,out.settings_button.y+7,78,28},15,1,p.text,0);
     out.title=label(at(338,82,W-378,52),36,1,p.text,0);
     out.subtitle=label(at(340,134,W-380,30),19,0,p.muted,0);
     out.status=label(at(388,182,280,28),15,1,p.text,0);
@@ -320,6 +326,7 @@ inline bool build_provider_card(oui::Builder& b,const providers::ProviderCardSna
     (void)b.set_text_valign(out.lyric_label,1);
     b.set_text(out.lyrics_text,"Lyrics");
     b.set_text(out.phone_text,"Phone");
+    b.set_text(out.settings_text,"Settings");
     b.set_text(out.spectrum_caption,"LIVE AUDIO SPECTRUM");
     b.set_text(out.lyric_title,"LYRICS");
     b.set_text(out.format_label,"48 kHz  ·  Stereo");
@@ -382,7 +389,7 @@ inline void show_phone_panel(oui::Builder& b,CardWidgets& w,bool open,const char
 
 // Widgets that belong to the player only / browser only.
 template<class F> void for_player_widgets(CardWidgets& w,F f){
-    for(void* x:{w.lyrics_bg,w.lyrics_icon,w.lyrics_text,w.phone_bg,w.phone_icon,w.phone_text,w.status_pill,w.status_ring,w.status_icon,w.status,
+    for(void* x:{w.lyrics_bg,w.lyrics_icon,w.lyrics_text,w.phone_bg,w.phone_icon,w.phone_text,w.settings_bg,w.settings_icon,w.settings_text,w.status_pill,w.status_ring,w.status_icon,w.status,
                  w.format_pill,w.format_ring,w.format_icon,w.format_label,w.spectrum_caption,w.title,w.subtitle,
                  w.list_bg,w.list_ring,w.volume_track,w.volume_fill,w.volume_knob,w.volume_value,w.repeat_left,
                  w.repeat_value,w.repeat_right,w.switch_track,w.switch_knob,w.folders_chevron,w.views_value,
@@ -548,7 +555,7 @@ inline void sync_provider_card(oui::Builder& b,const providers::ProviderCardSnap
         for(unsigned i=0;i<kBrowserRows;i++)if(browser)b.set_visible(w.browser_ring[i],false);
         else for(void* x:{w.browser_bg[i],w.browser_ring[i],w.browser_thumb[i],w.browser_title[i],w.browser_detail[i]})b.set_visible(x,false);
         if(!browser)for(void* x:{w.progress_track,w.progress_fill,w.progress_knob,w.time_left,w.time_right})b.set_visible(x,true);
-        else for(void* x:{w.progress_track,w.progress_fill,w.progress_knob,w.time_left,w.time_right,w.lyrics_ring,w.phone_ring})b.set_visible(x,false);
+        else for(void* x:{w.progress_track,w.progress_fill,w.progress_knob,w.time_left,w.time_right,w.lyrics_ring,w.phone_ring,w.settings_ring})b.set_visible(x,false);
         for(unsigned i=0;i<kTransport;i++)b.set_visible(w.transport_ring[i],false);
         for(unsigned i=0;i<kSettings;i++){b.set_visible(w.row_bg[i],false);b.set_visible(w.row_ring[i],false);}
         b.set_visible(w.letter_rail,show_letters);b.set_visible(w.letter_layer,show_letters);b.set_visible(w.letter_selected,show_letters);
@@ -619,6 +626,8 @@ inline void focus_provider_control(oui::Builder& b,const providers::ProviderCard
     const auto& c=m.controls;
     b.set_visible(w.lyrics_ring,selected==SlotLyrics);
     b.set_visible(w.phone_ring,selected==SlotPhone);
+    b.set_visible(w.settings_ring,selected==SlotSettings);
+    (void)b.set_tint(w.settings_bg,selected==SlotSettings?p.selected:p.surface);
     (void)b.set_tint(w.phone_bg,selected==SlotPhone?p.selected:p.surface);
     (void)b.set_tint(w.lyrics_bg,selected==SlotLyrics?p.selected:p.surface);
     (void)b.set_tint(w.lyrics_icon,w.lyrics_side?p.accent:p.muted);

@@ -94,8 +94,17 @@ std::vector<LibraryTrack> g_smb_folder_tracks;
 char g_smb_active_folder[256]{};
 char g_library_root[512]{};
 char g_config_path[384]="/user/data/vintendo-music/music.conf";
-char g_smb_host[128]="",g_smb_ip[64]{},g_smb_share[128]="music",g_smb_user[128]="Guest",g_smb_password[128]{},g_smb_root[256]{};
-bool g_smb_enabled=false;
+// The network share. Settings on the TV can change it at any time, so threads
+// work from a copy (share_config).
+struct ShareConfig{bool enabled=false;char host[128]="",ip[64]{},share[128]="music",user[128]="Guest",password[128]{},root[256]{};};
+ShareConfig g_share;
+pthread_mutex_t g_share_mutex=PTHREAD_MUTEX_INITIALIZER;
+ipc::ShareState g_share_state=ipc::ShareState::Idle; // g_share_mutex
+char g_share_message[112]{};                         // g_share_mutex
+bool g_share_test_pending=false;                     // g_mutex
+ShareConfig share_config(){
+    pthread_mutex_lock(&g_share_mutex);const ShareConfig copy=g_share;pthread_mutex_unlock(&g_share_mutex);return copy;
+}
 unsigned g_current_track=0;
 unsigned g_queue_position=0;
 std::uint32_t g_track_generation=0;
@@ -136,6 +145,7 @@ std::vector<std::string> g_folder_art_queue;
 std::unordered_map<std::uint64_t,bool> g_folder_art_tried;
 volatile sig_atomic_t g_signal_stop = 0;
 void log_line(const char* message);
+bool write_file_all(int fd,const void* data,std::size_t size);
 
 std::uint64_t mono_ns() {
     timespec t{};
@@ -205,18 +215,87 @@ void scan_root(const char* path,unsigned depth=0) {
         struct stat child_st{};if(::lstat(child,&child_st)==0&&S_ISDIR(child_st.st_mode))scan_root(child,depth+1);else{add_track(child);add_playlist(child);}}
     ::closedir(dir);
 }
-struct smb2_context* smb_connect(){
-    if(!g_smb_enabled||!g_smb_share[0])return nullptr;
-    struct smb2_context* ctx=smb2_init_context();if(!ctx)return nullptr;
+enum class ShareError{None,Off,Address,NoAnswer,Login,Share,Other};
+#ifndef VINTENDO_MUSIC_OFFLINE
+// libsmb2 waits far too long for an address nobody answers on, and that would
+// stall the card, so knock on the SMB port first.
+bool smb_reachable(const in_addr& address){
+    const int fd=::socket(AF_INET,SOCK_STREAM,0);if(fd<0)return false;
+    const int flags=::fcntl(fd,F_GETFL,0);(void)::fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+    sockaddr_in to{};to.sin_family=AF_INET;to.sin_port=htons(445);to.sin_addr=address;
+    bool ok=::connect(fd,reinterpret_cast<sockaddr*>(&to),sizeof to)==0;
+    if(!ok&&errno==EINPROGRESS){
+        pollfd event{fd,POLLOUT,0};int error=0;socklen_t size=sizeof error;
+        ok=::poll(&event,1,1500)==1&&::getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)==0&&!error;
+    }
+    ::close(fd);return ok;
+}
+#endif
+struct smb2_context* smb_connect(ShareError* why=nullptr){
+    const ShareConfig share=share_config();
+    auto fail=[&](ShareError error)->struct smb2_context*{if(why)*why=error;return nullptr;};
+    if(!share.enabled||!share.share[0])return fail(ShareError::Off);
+    const char* host=share.ip[0]?share.ip:share.host;
+#ifndef VINTENDO_MUSIC_OFFLINE
+    in_addr address{};
+    if(::inet_pton(AF_INET,host,&address)!=1){
+        const hostent* found=host[0]?::gethostbyname(host):nullptr;
+        if(!found||found->h_addrtype!=AF_INET||!found->h_addr_list[0])return fail(ShareError::Address);
+        std::memcpy(&address,found->h_addr_list[0],sizeof address);
+    }
+    if(!smb_reachable(address))return fail(ShareError::NoAnswer);
+#endif
+    struct smb2_context* ctx=smb2_init_context();if(!ctx)return fail(ShareError::Other);
     smb2_set_timeout(ctx,4);smb2_set_version(ctx,SMB2_VERSION_ANY);
     smb2_set_security_mode(ctx,SMB2_NEGOTIATE_SIGNING_ENABLED);
-    smb2_set_user(ctx,g_smb_user[0]?g_smb_user:"Guest");
-    smb2_set_password(ctx,g_smb_password[0]?g_smb_password:nullptr);
-    const char* host=g_smb_host;
-    if(g_smb_ip[0])host=g_smb_ip;
-    else if(!::gethostbyname(g_smb_host)){smb2_destroy_context(ctx);return nullptr;}
-    if(smb2_connect_share(ctx,host,g_smb_share,g_smb_user[0]?g_smb_user:"Guest")<0){smb2_destroy_context(ctx);return nullptr;}
+    const char* user=share.user[0]?share.user:"Guest";
+    smb2_set_user(ctx,user);
+    smb2_set_password(ctx,share.password[0]?share.password:nullptr);
+    if(smb2_connect_share(ctx,host,share.share,user)<0){
+        const auto status=static_cast<std::uint32_t>(smb2_get_nterror(ctx));
+        const char* text=smb2_get_error(ctx);if(!text)text="";
+        char line[200];std::snprintf(line,sizeof line,"SMB connect failed status=%08x %.140s",unsigned(status),text);log_line(line);
+        const ShareError error=
+            status==SMB2_STATUS_BAD_NETWORK_NAME||std::strstr(text,"BAD_NETWORK_NAME")?ShareError::Share:
+            status==SMB2_STATUS_LOGON_FAILURE||status==SMB2_STATUS_ACCESS_DENIED||
+                std::strstr(text,"LOGON")||std::strstr(text,"ACCESS_DENIED")||std::strstr(text,"ACCOUNT")?ShareError::Login:ShareError::Other;
+        smb2_destroy_context(ctx);return fail(error);
+    }
     return ctx;
+}
+void set_share_state(ipc::ShareState state,const char* message){
+    pthread_mutex_lock(&g_share_mutex);
+    g_share_state=state;std::snprintf(g_share_message,sizeof g_share_message,"%s",message);
+    pthread_mutex_unlock(&g_share_mutex);
+}
+// Tries the share just entered in Settings (library thread).
+void test_share(){
+    const ShareConfig share=share_config();
+    if(!share.enabled){set_share_state(ipc::ShareState::Idle,"Saved. Playing from this PS5 and USB drives only.");return;}
+    set_share_state(ipc::ShareState::Connecting,"Connecting...");
+    const char* host=share.ip[0]?share.ip:share.host;
+    char message[112];ShareError why=ShareError::None;
+    struct smb2_context* ctx=smb_connect(&why);
+    if(ctx){
+        unsigned items=0;struct smb2dir* dir=smb2_opendir(ctx,share.root);
+        if(dir){
+            struct smb2dirent* entry;while((entry=smb2_readdir(ctx,dir)))if(entry->name&&entry->name[0]&&entry->name[0]!='.')++items;
+            smb2_closedir(ctx,dir);
+        }
+        smb2_destroy_context(ctx);
+        if(dir){
+            std::snprintf(message,sizeof message,"Connected! Found %u folders and files.",items);
+            set_share_state(ipc::ShareState::Connected,message);return;
+        }
+        std::snprintf(message,sizeof message,"Signed in, but the shared folder couldn't be opened.");
+    }else switch(why){
+        case ShareError::Address:std::snprintf(message,sizeof message,"Couldn't find %.40s. Try its IP address instead.",host);break;
+        case ShareError::NoAnswer:std::snprintf(message,sizeof message,"No answer from %.40s. Check the address and file sharing.",host);break;
+        case ShareError::Login:std::snprintf(message,sizeof message,"The user name or password was refused.");break;
+        case ShareError::Share:std::snprintf(message,sizeof message,"There's no shared folder named %.40s.",share.share);break;
+        default:std::snprintf(message,sizeof message,"Couldn't connect to %.40s.",host);
+    }
+    set_share_state(ipc::ShareState::Failed,message);
 }
 bool safe_relative_path(const char* path,std::size_t length){
     if(length>=256||(length&&path[0]=='/'))return false;
@@ -262,18 +341,18 @@ void load_radio_compatible_config(){
     if(st.st_mode&077)(void)::fchmod(config_fd,0600);
     FILE* file=::fdopen(config_fd,"r");if(!file){::close(config_fd);return;}char line[512];
     while(std::fgets(line,sizeof line,file)){line[std::strcspn(line,"\r\n")]=0;
-        if(!std::strncmp(line,"smb=",4))g_smb_enabled=std::atoi(line+4)!=0;
-        else if(!std::strncmp(line,"server=",7))std::snprintf(g_smb_host,sizeof g_smb_host,"%.127s",line+7);
-        else if(!std::strncmp(line,"server_ip=",10))std::snprintf(g_smb_ip,sizeof g_smb_ip,"%.63s",line+10);
-        else if(!std::strncmp(line,"share=",6))std::snprintf(g_smb_share,sizeof g_smb_share,"%.127s",line+6);
-        else if(!std::strncmp(line,"username=",9))std::snprintf(g_smb_user,sizeof g_smb_user,"%.127s",line+9);
-        else if(!std::strncmp(line,"password=",9))std::snprintf(g_smb_password,sizeof g_smb_password,"%.127s",line+9);
+        if(!std::strncmp(line,"smb=",4))g_share.enabled=std::atoi(line+4)!=0;
+        else if(!std::strncmp(line,"server=",7))std::snprintf(g_share.host,sizeof g_share.host,"%.127s",line+7);
+        else if(!std::strncmp(line,"server_ip=",10))std::snprintf(g_share.ip,sizeof g_share.ip,"%.63s",line+10);
+        else if(!std::strncmp(line,"share=",6))std::snprintf(g_share.share,sizeof g_share.share,"%.127s",line+6);
+        else if(!std::strncmp(line,"username=",9))std::snprintf(g_share.user,sizeof g_share.user,"%.127s",line+9);
+        else if(!std::strncmp(line,"password=",9))std::snprintf(g_share.password,sizeof g_share.password,"%.127s",line+9);
         // `smb_root` was a legacy Radio-VI scan restriction. Applying it here
         // hid every sibling directory when it pointed at an album. Vintendo
         // starts at the share root by default; an explicit Vintendo-only
         // `smb_browse_root` may narrow the tree when desired.
         else if(!std::strncmp(line,"smb_browse_root=",16)){
-            const char* root=line+16;if(safe_relative_path(root,std::strlen(root)))std::snprintf(g_smb_root,sizeof g_smb_root,"%.255s",root);
+            const char* root=line+16;if(safe_relative_path(root,std::strlen(root)))std::snprintf(g_share.root,sizeof g_share.root,"%.255s",root);
         }
     }
     std::fclose(file);
@@ -301,7 +380,7 @@ void refresh_library() {
     pthread_mutex_lock(&g_mutex);g_library.swap(fresh);g_playlists.swap(playlists);g_current_track=0;
     if(preserve[0])for(std::size_t i=0;i<g_library.size();++i)if(!std::strcmp(g_library[i].path,preserve)){g_current_track=static_cast<unsigned>(i);break;}
     g_status.library_count=static_cast<std::uint32_t>(g_library.size());
-    if(g_library.empty())g_status.source=g_smb_enabled?ipc::Source::Smb:ipc::Source::None;
+    if(g_library.empty())g_status.source=share_config().enabled?ipc::Source::Smb:ipc::Source::None;
     else if(std::strncmp(g_library[g_current_track].path,"smb://",6))g_status.source=std::strstr(g_library[g_current_track].path,"/mnt/usb")?ipc::Source::Usb:ipc::Source::Internal;
     g_queue.clear();for(unsigned i=0;i<g_library.size();i++)g_queue.push_back(i);g_queue_position=0;
     for(unsigned i=0;i<g_queue.size();i++)if(g_queue[i]==g_current_track){g_queue_position=i;break;}
@@ -315,10 +394,13 @@ void refresh_library() {
 void* library_main(void*){
     for(;;){
         pthread_mutex_lock(&g_mutex);
-        while(!g_stop.load()&&!g_library_refresh_pending)pthread_cond_wait(&g_changed,&g_mutex);
+        while(!g_stop.load()&&!g_library_refresh_pending&&!g_share_test_pending)pthread_cond_wait(&g_changed,&g_mutex);
         if(g_stop.load()){pthread_mutex_unlock(&g_mutex);break;}
-        g_library_refresh_pending=false;
+        const bool test=g_share_test_pending,refresh=g_library_refresh_pending;
+        g_share_test_pending=g_library_refresh_pending=false;
         pthread_mutex_unlock(&g_mutex);
+        if(test)test_share();
+        if(!refresh)continue;
         refresh_library();
         if(g_auto_play){
             pthread_mutex_lock(&g_mutex);
@@ -437,8 +519,9 @@ bool copy_local_art(std::uint64_t key,const char* local){
 // else (one level down) the same for its first subfolder, so an artist folder
 // shows its first album.
 bool find_folder_art(struct smb2_context* ctx,const char* relative,std::uint64_t key,int depth){
+    const ShareConfig share=share_config();
     char remote[512];
-    const int n=std::snprintf(remote,sizeof remote,"%s%s%s",g_smb_root,(g_smb_root[0]&&relative[0])?"/":"",relative);
+    const int n=std::snprintf(remote,sizeof remote,"%s%s%s",share.root,(share.root[0]&&relative[0])?"/":"",relative);
     if(n<0||std::size_t(n)>=sizeof remote)return false;
     static const char* names[]={"cover.jpg","folder.jpg","album.jpg","front.jpg","cover.png","folder.png","album.png","front.png"};
     for(const char* name:names){
@@ -471,7 +554,7 @@ bool find_folder_art(struct smb2_context* ctx,const char* relative,std::uint64_t
     if(!first_track.empty()){
         char rel[512],uri[1024];
         std::snprintf(rel,sizeof rel,"%s%s%s",relative,relative[0]?"/":"",first_track.c_str());
-        std::snprintf(uri,sizeof uri,"smb://%s/%s/%s%s%s",g_smb_ip[0]?g_smb_ip:g_smb_host,g_smb_share,
+        std::snprintf(uri,sizeof uri,"smb://%s/%s/%s%s%s",share.ip[0]?share.ip:share.host,share.share,
             remote,remote[0]?"/":"",first_track.c_str());
         LibraryTrack track=make_smb_track(uri,rel,first_track.c_str());
         (void)enrich_track(track,ctx);
@@ -1194,11 +1277,12 @@ struct SmbBrowseEntry { bool folder=false;char path[512]{},title[96]{};LibraryTr
 // Lists one SMB folder (relative to the configured root), sorted. Touches no
 // shared state, so the VMT1 and phone threads may each call it.
 bool list_smb_folder(const char* query,std::size_t query_len,std::vector<SmbBrowseEntry>& entries,std::vector<LibraryTrack>& folder_tracks){
-    if(!g_smb_enabled||query_len>=sizeof ipc::Request::query||!safe_relative_path(query,query_len)||
-       !safe_relative_path(g_smb_root,std::strlen(g_smb_root)))return false;
+    const ShareConfig share=share_config();
+    if(!share.enabled||query_len>=sizeof ipc::Request::query||!safe_relative_path(query,query_len)||
+       !safe_relative_path(share.root,std::strlen(share.root)))return false;
     char remote[512]{};
-    int n=std::snprintf(remote,sizeof remote,"%s%s%.*s",g_smb_root,
-        (g_smb_root[0]&&query_len)?"/":"",int(query_len),query);
+    int n=std::snprintf(remote,sizeof remote,"%s%s%.*s",share.root,
+        (share.root[0]&&query_len)?"/":"",int(query_len),query);
     if(n<0||std::size_t(n)>=sizeof remote)return false;
     struct smb2_context* ctx=smb_connect();
     if(!ctx){log_line("SMB folder browse failed stage=connect");return false;}
@@ -1217,11 +1301,11 @@ bool list_smb_folder(const char* query,std::size_t query_len,std::vector<SmbBrow
         if(entry->st.smb2_type==SMB2_TYPE_DIRECTORY)item.folder=true;
         else {
             char full_relative[768]{};
-            n=std::snprintf(full_relative,sizeof full_relative,"%s%s%s",g_smb_root,
-                (g_smb_root[0]&&item.path[0])?"/":"",item.path);
+            n=std::snprintf(full_relative,sizeof full_relative,"%s%s%s",share.root,
+                (share.root[0]&&item.path[0])?"/":"",item.path);
             if(n<0||std::size_t(n)>=sizeof full_relative)continue;
             char uri[1024]{};
-            n=std::snprintf(uri,sizeof uri,"smb://%s/%s/%s",g_smb_ip[0]?g_smb_ip:g_smb_host,g_smb_share,full_relative);
+            n=std::snprintf(uri,sizeof uri,"smb://%s/%s/%s",share.ip[0]?share.ip:share.host,share.share,full_relative);
             if(n<0||std::size_t(n)>=sizeof uri||!vr_is_audio(uri))continue;
             item.track=make_smb_track(uri,item.path,entry->name);
             folder_tracks.push_back(item.track);
@@ -1459,6 +1543,67 @@ ipc::Result apply_command(ipc::Operation op,const ipc::Request& payload){
         pthread_mutex_unlock(&g_mutex);
         return result;
 }
+ipc::ShareSettings share_settings(){
+    ipc::ShareSettings out{};
+    pthread_mutex_lock(&g_share_mutex);
+    out.enabled=g_share.enabled;out.has_password=g_share.password[0]!=0;out.state=g_share_state;
+    std::snprintf(out.host,sizeof out.host,"%.63s",g_share.ip[0]?g_share.ip:g_share.host);
+    std::snprintf(out.share,sizeof out.share,"%.79s",g_share.share);
+    std::snprintf(out.user,sizeof out.user,"%.79s",g_share.user);
+    std::snprintf(out.message,sizeof out.message,"%s",g_share_message);
+    pthread_mutex_unlock(&g_share_mutex);
+    return out;
+}
+bool write_config(const ShareConfig& c){
+    char folder[sizeof g_config_path],temporary[sizeof g_config_path+8];
+    std::snprintf(folder,sizeof folder,"%s",g_config_path);
+    char* slash=std::strrchr(folder,'/');
+    if(slash&&slash!=folder){*slash=0;if(::mkdir(folder,0755)&&errno!=EEXIST)return false;}
+    std::snprintf(temporary,sizeof temporary,"%s.new",g_config_path);
+    (void)::unlink(temporary);
+    const int fd=::open(temporary,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);if(fd<0)return false;
+    char text[1280];
+    const int n=std::snprintf(text,sizeof text,"# Saved by Play Pod. You can change these in Settings on the TV.\nsmb=%d\nserver=%s\nserver_ip=%s\nshare=%s\nusername=%s\npassword=%s\nsmb_browse_root=%s\n",
+        c.enabled?1:0,c.host,c.ip,c.share,c.user,c.password,c.root);
+    const bool ok=n>0&&std::size_t(n)<sizeof text&&write_file_all(fd,text,std::size_t(n))&&::fsync(fd)==0;
+    if(::close(fd)!=0||!ok||::rename(temporary,g_config_path)!=0){(void)::unlink(temporary);return false;}
+    return true;
+}
+ipc::ShareSettings save_share(ipc::ShareSettings in){
+    auto refuse=[&](const char* message){set_share_state(ipc::ShareState::Failed,message);return share_settings();};
+    in.host[sizeof in.host-1]=in.share[sizeof in.share-1]=in.user[sizeof in.user-1]=in.password[sizeof in.password-1]=0;
+    for(const char* text:{in.host,in.share,in.user,in.password})
+        for(const char* p=text;*p;++p)if(static_cast<unsigned char>(*p)<32||*p==127)return refuse("Those details have a character that can't be used.");
+    if(in.enabled&&!in.host[0])return refuse("Enter the address of your PC or NAS.");
+    if(in.enabled&&!in.share[0])return refuse("Enter the name of the shared folder.");
+    if(std::strpbrk(in.share,"/\\"))return refuse("Enter only the shared folder's name, without slashes.");
+    ShareConfig next=share_config();const ShareConfig before=next;
+    next.enabled=in.enabled!=0;
+    in_addr address{};const bool numeric=::inet_pton(AF_INET,in.host,&address)==1;
+    std::snprintf(next.ip,sizeof next.ip,"%s",numeric?in.host:"");
+    std::snprintf(next.host,sizeof next.host,"%s",numeric?"":in.host);
+    std::snprintf(next.share,sizeof next.share,"%s",in.share);
+    std::snprintf(next.user,sizeof next.user,"%s",in.user[0]?in.user:"Guest");
+    if(!in.keep_password)std::snprintf(next.password,sizeof next.password,"%s",in.password);
+    // A folder limit set by hand belongs to the share it was written for.
+    const bool moved=std::strcmp(next.ip,before.ip)||std::strcmp(next.host,before.host)||std::strcmp(next.share,before.share);
+    if(moved)next.root[0]=0;
+    if(!write_config(next))return refuse("Couldn't save the settings on this PS5.");
+    pthread_mutex_lock(&g_share_mutex);
+    g_share=next;g_share_state=ipc::ShareState::Connecting;
+    std::snprintf(g_share_message,sizeof g_share_message,"Connecting...");
+    pthread_mutex_unlock(&g_share_mutex);
+    ++g_smb_listing_generation;
+    pthread_mutex_lock(&g_mutex);
+    g_share_test_pending=true;
+    if(moved||next.enabled!=before.enabled){
+        g_library_refresh_pending=true; // drops songs queued from the old share
+        g_folder_art_queue.clear();g_folder_art_tried.clear();
+    }
+    pthread_cond_broadcast(&g_changed);pthread_mutex_unlock(&g_mutex);
+    log_line("share settings saved");
+    return share_settings();
+}
 void handle_client(int fd) {
     const auto started=mono_ns();
     ipc::Header header{}; ipc::Request payload{};
@@ -1475,13 +1620,15 @@ void handle_client(int fd) {
     else if(header.protocol!=ipc::version)invalid="version";
     else if(header.kind!=ipc::Kind::Request)invalid="kind";
     else if(header.payload_size>ipc::max_payload)invalid="payload_limit";
-    else if(header.payload_size!=sizeof payload)invalid="request_size";
+    else if(header.payload_size!=(header.operation==static_cast<std::uint16_t>(ipc::Operation::SaveShare)?sizeof(ipc::ShareSettings):sizeof payload))invalid="request_size";
     if(invalid){
         char line[224];std::snprintf(line,sizeof line,"VMT1 server validation=fail field=%s magic=%08x version=%u kind=%u payload=%u id=%u",
             invalid,unsigned(header.magic),unsigned(header.protocol),unsigned(header.kind),unsigned(header.payload_size),unsigned(header.request_id));
         log_line(line);fail(header.operation,header.request_id,-1,0);return;
     }
-    stage=VmtStage::ReceivePayload;in=vmt_read_all(fd,&payload,sizeof payload);rx+=in.bytes;rc=in.rc;error=in.error;
+    ipc::ShareSettings settings{};
+    stage=VmtStage::ReceivePayload;
+    in=header.payload_size==sizeof settings?vmt_read_all(fd,&settings,sizeof settings):vmt_read_all(fd,&payload,sizeof payload);rx+=in.bytes;rc=in.rc;error=in.error;
     if(!in.ok){fail(header.operation,header.request_id,rc,error);return;}
     const auto op=static_cast<ipc::Operation>(header.operation);
     stage=VmtStage::Dispatch;
@@ -1500,6 +1647,13 @@ void handle_client(int fd) {
         response.request_id=header.request_id;response.payload_size=sizeof page;
         stage=VmtStage::SendHeader;auto out=vmt_write_all(fd,&response,sizeof response);tx+=out.bytes;rc=out.rc;error=out.error;
         if(out.ok){stage=VmtStage::SendPayload;out=vmt_write_all(fd,&page,sizeof page);tx+=out.bytes;rc=out.rc;error=out.error;}
+        vmt_diag(!out.ok,header.operation,header.request_id,stage,rc,error,rx,tx,elapsed());
+    } else if(op==ipc::Operation::GetShare||op==ipc::Operation::SaveShare){
+        const ipc::ShareSettings reply=op==ipc::Operation::SaveShare?save_share(settings):share_settings();
+        ipc::Header response{};response.kind=ipc::Kind::Response;response.operation=header.operation;
+        response.request_id=header.request_id;response.payload_size=sizeof reply;
+        stage=VmtStage::SendHeader;auto out=vmt_write_all(fd,&response,sizeof response);tx+=out.bytes;rc=out.rc;error=out.error;
+        if(out.ok){stage=VmtStage::SendPayload;out=vmt_write_all(fd,&reply,sizeof reply);tx+=out.bytes;rc=out.rc;error=out.error;}
         vmt_diag(!out.ok,header.operation,header.request_id,stage,rc,error,rx,tx,elapsed());
     } else {
         const ipc::Result result=apply_command(op,payload);
@@ -1746,7 +1900,7 @@ int main(int argc,char** argv) {
         g_log=std::fopen(g_log_path,"a");
     }
     load_radio_compatible_config();
-    g_status.playback=ipc::Playback::Stopped; g_status.source=g_smb_enabled?ipc::Source::Smb:ipc::Source::None;
+    g_status.playback=ipc::Playback::Stopped; g_status.source=g_share.enabled?ipc::Source::Smb:ipc::Source::None;
     g_status.independent_volume=100; g_status.sampled_at_ms=mono_ms();
     g_status.queue_count=0;g_status.library_count=0;
     std::signal(SIGINT,on_signal); std::signal(SIGTERM,on_signal);
@@ -1774,7 +1928,7 @@ int main(int argc,char** argv) {
     // SMB is the active source for SMB-configured installations. Avoid walking
     // local/USB trees during startup; the user can explicitly request that scan
     // with RefreshLibrary without delaying the SMB browser or relay.
-    pthread_mutex_lock(&g_mutex);g_library_refresh_pending=!g_smb_enabled;pthread_mutex_unlock(&g_mutex);
+    pthread_mutex_lock(&g_mutex);g_library_refresh_pending=!g_share.enabled;pthread_mutex_unlock(&g_mutex);
     thread_rc=start_thread(&g_library_thread,library_main);
     if(thread_rc){
         char line[128];std::snprintf(line,sizeof line,"thread_start name=library rc=%d; startup aborted",thread_rc);log_line(line);
@@ -1785,7 +1939,7 @@ int main(int argc,char** argv) {
         std::fprintf(stderr,"library worker thread creation failed: rc=%d\n",thread_rc);return 5;
     }
     g_library_thread_started=true;
-    log_line(g_smb_enabled
+    log_line(g_share.enabled
         ?"thread_start name=library rc=0; SMB mode defers local/USB scan until RefreshLibrary"
         :"thread_start name=library rc=0; initial local/USB scan queued");
     thread_rc=start_thread(&g_vmt_thread,vmt_server_main);
