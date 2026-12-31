@@ -121,7 +121,8 @@ static int run(){
     (void)kernel_dynlib_handle(r.pid,"libkernel_web.sprx",&web);
     (void)kernel_dynlib_handle(r.pid,"libSceSystemService.sprx",&system);
     (void)kernel_dynlib_handle(r.pid,"libSceLibcInternal.sprx",&libc);
-    std::uint32_t audioout=0,audioin=0,userservice=0;
+    std::uint32_t audioout=0,audioin=0,userservice=0,pad=0;
+    if(r.mode==Mode::Service)(void)kernel_dynlib_handle(r.pid,"libScePad.sprx",&pad);
     if(probe||r.mode==Mode::Service){(void)kernel_dynlib_handle(r.pid,"libSceAudioOut.sprx",&audioout);
         (void)kernel_dynlib_handle(r.pid,"libSceAudioIn.sprx",&audioin);
         (void)kernel_dynlib_handle(r.pid,"libSceUserService.sprx",&userservice);}
@@ -148,9 +149,10 @@ static int run(){
             note("MONO-ARRAY %s module=%u address=0x%llx%s",symbols[i],mono,
                 (unsigned long long)r.functions[i],r.functions[i]?"":" MISSING (dynamic texture disabled)");continue;
         }
-        if(i>=AudioOutInit&&i<=UserGetForegroundUser){
+        const bool pad_call=i>=PadGetHandle&&i<=PadResetLightBar;
+        if((i>=AudioOutInit&&i<=UserGetForegroundUser)||pad_call){
             if(!probe&&r.mode!=Mode::Service)continue;
-            const auto handle=i<=AudioOutClose?audioout:i<=AudioInClose?audioin:userservice;
+            const auto handle=pad_call?pad:i<=AudioOutClose?audioout:i<=AudioInClose?audioin:userservice;
             std::uint64_t value=handle?kernel_dynlib_dlsym(r.pid,handle,symbols[i]):0;
             if(handle&&!address(value)){char nid[12]{};if(nid_encode(symbols[i],nid))value=kernel_dynlib_resolve(r.pid,handle,nid);}
             r.functions[i]=address(value)?value:0;

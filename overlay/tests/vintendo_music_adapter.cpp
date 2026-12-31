@@ -31,6 +31,8 @@ struct Fixture {
     char last_query[256]{};
     unsigned fail_browse = 0;
     ipc::ShareSettings saved{};
+    ipc::Status status{};
+    bool custom_status = false;
 };
 
 static int exchange(void* opaque, const ipc::Header& request, const void* input, void* output,
@@ -45,15 +47,24 @@ static int exchange(void* opaque, const ipc::Header& request, const void* input,
     response->request_id = request.request_id;
 
     if (request.operation == static_cast<unsigned>(ipc::Operation::Status)) {
-        ipc::Status status{};
-        status.playback = ipc::Playback::Stopped;
-        status.source = ipc::Source::Smb;
-        status.independent_volume = 50;
-        status.library_count = 16;
+        ipc::Status status = fixture.custom_status ? fixture.status : ipc::Status{};
+        if (!fixture.custom_status) {
+            status.playback = ipc::Playback::Stopped;
+            status.source = ipc::Source::Smb;
+            status.independent_volume = 50;
+            status.library_count = 16;
+        }
         response->payload_size = sizeof status;
         assert(capacity >= sizeof status);
         std::memcpy(output, &status, sizeof status);
         return static_cast<int>(sizeof status);
+    }
+    if (request.operation == static_cast<unsigned>(ipc::Operation::SetAirPlay)) {
+        ipc::Result reply{};
+        response->payload_size = sizeof reply;
+        assert(capacity >= sizeof reply);
+        std::memcpy(output, &reply, sizeof reply);
+        return static_cast<int>(sizeof reply);
     }
     if (request.operation == static_cast<unsigned>(ipc::Operation::BrowseFolders)) {
         ++fixture.browse_requests;
@@ -126,9 +137,12 @@ int main() {
 
     ProviderCardSnapshot snapshot{};
     assert(adapter.snapshot(snapshot));
-    // Player order matches the card: lyrics, transport, then the settings rows.
-    assert(snapshot.control_count == 13);
+    // Player order matches the card: lyrics, transport, settings, AirPlay and Info.
+    assert(snapshot.control_count == 15);
     assert(std::strcmp(snapshot.controls[11].id, "phone") == 0);
+    assert(std::strcmp(snapshot.controls[12].id, "settings") == 0);
+    assert(std::strcmp(snapshot.controls[13].id, "airplay-menu") == 0);
+    assert(std::strcmp(snapshot.controls[14].id, "band-info") == 0);
     assert(std::strcmp(snapshot.controls[0].id, "lyrics") == 0);
     assert(std::strcmp(snapshot.controls[3].id, "playback") == 0);
     assert(std::strcmp(snapshot.controls[6].id, "volume") == 0);
@@ -183,8 +197,10 @@ int main() {
     std::snprintf(back.control_id, sizeof back.control_id, "back");
     assert(adapter.execute(back, result));
     assert(adapter.snapshot(snapshot));
-    assert(snapshot.control_count == 13);
+    assert(snapshot.control_count == 15);
     assert(std::strcmp(snapshot.controls[12].id, "settings") == 0);
+    assert(std::strcmp(snapshot.controls[13].id, "airplay-menu") == 0);
+    assert(std::strcmp(snapshot.controls[14].id, "band-info") == 0);
     assert(std::strcmp(snapshot.controls[0].id, "lyrics") == 0);
     assert(std::strcmp(snapshot.controls[9].id, "browse-smb") == 0);
 
@@ -210,6 +226,39 @@ int main() {
     assert(adapter.share_settings(seen));
     assert(seen.has_password && !seen.password[0] && !std::strcmp(seen.host, "nas"));
     assert(!adapter.share_off());
+
+    // AirPlay toggle, stream status formatting, and PIN change notification.
+    ProviderCommand air{};
+    std::snprintf(air.control_id, sizeof air.control_id, "airplay");
+    air.checked = true;
+    assert(adapter.execute(air, result));
+    adapter.update(6000);
+    assert(fixture.last_operation == static_cast<unsigned>(ipc::Operation::SetAirPlay));
+    assert(fixture.last_value == 1);
+    fixture.custom_status = true;
+    fixture.status = {};
+    fixture.status.source = ipc::Source::Stream;
+    fixture.status.playback = ipc::Playback::Loading;
+    fixture.status.airplay = ipc::air_ready;
+    std::snprintf(fixture.status.title, sizeof fixture.status.title, "AirPlay");
+    adapter.update(7000);
+    assert(adapter.consume_changed());
+    assert(adapter.snapshot(snapshot));
+    assert(std::strcmp(snapshot.status, "AirPlay  ·  Waiting") == 0);
+    fixture.status.airplay = ipc::air_pin_base + 427;
+    adapter.update(8000);
+    assert(adapter.consume_changed());
+    assert(adapter.status().airplay == ipc::air_pin_base + 427);
+    fixture.status.playback = ipc::Playback::Playing;
+    fixture.status.airplay = ipc::air_ready;
+    adapter.update(9000);
+    assert(adapter.snapshot(snapshot));
+    assert(std::strcmp(snapshot.status, "AirPlay  ·  Playing") == 0);
+    air.checked = false;
+    assert(adapter.execute(air, result));
+    adapter.update(10000);
+    assert(fixture.last_operation == static_cast<unsigned>(ipc::Operation::SetAirPlay));
+    assert(fixture.last_value == 0);
 
     std::puts("Music browser back-to-player regression passed");
     return 0;

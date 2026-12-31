@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // playpod.elf: everything in one file. Copies Play Pod onto the PS5, then asks
-// the ELF loader that started it to start the player and the card.
+// the ELF loader that started it to start the player, Control Center card, and overlay.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,10 +23,22 @@
 
 #define FOLDER "/user/data/playpod/"
 #define PLAYER FOLDER "vintendo-musicd.elf"
+#define CC_CARD FOLDER "vintendo-cc-card.elf"
 #define CARD FOLDER "vintendo-shellui-service.elf"
-#define CARD_PROCESS "vintendo-native-ui" // the name the card gives its process
+#define STAMP_FILE FOLDER "installed.ver"
+#define MUSIC_DIR "/user/data/vintendo-native-ui"
+#define PHONE_KEY MUSIC_DIR "/phone.key"
+#define CC_STATE MUSIC_DIR "/cc-state.txt"
+#define CC_FORCE_RELOAD MUSIC_DIR "/cc-force-reload"
+#define CARD_PROCESS "vintendo-native-ui"
+#define CC_PROCESS "vintendo-cc-card"
+#define PLAYER_PROCESS "vintendo-musicd"
 #define LOADER_PORT 9021
 #define PLAYER_PORT 9132
+
+#ifndef PLAYPOD_BUILD_STAMP
+#define PLAYPOD_BUILD_STAMP "dev"
+#endif
 
 typedef struct { char unused[45]; char message[3075]; } notification;
 int sceKernelSendNotificationRequest(int, notification*, size_t, int);
@@ -46,22 +58,44 @@ static void pause_ms(long ms) {
     (void)nanosleep(&wait, NULL);
 }
 
-static int card_running(void) {
-    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0}, found = 0;
+static pid_t find_process(const char* prefix) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    pid_t found = -1;
     size_t size = 0;
-    if (sysctl(mib, 4, NULL, &size, NULL, 0) || !size || size > 16 * 1024 * 1024) return 0;
-    size += size / 4; // processes may start in between
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) || !size || size > 16 * 1024 * 1024) return -1;
+    size += size / 4;
     char* data = malloc(size);
-    if (!data) return 0;
+    if (!data) return -1;
     if (!sysctl(mib, 4, data, &size, NULL, 0))
         for (size_t at = 0; at + sizeof(struct kinfo_proc) <= size;) {
             const struct kinfo_proc* p = (const struct kinfo_proc*)(data + at);
             if (p->ki_structsize < (int)sizeof *p || (size_t)p->ki_structsize > size - at) break;
-            if (!strncmp(p->ki_comm, CARD_PROCESS, strlen(CARD_PROCESS))) found = 1;
+            if (!strncmp(p->ki_comm, prefix, strlen(prefix))) found = p->ki_pid;
             at += (size_t)p->ki_structsize;
         }
     free(data);
     return found;
+}
+
+static int card_running(void) { return find_process(CARD_PROCESS) > 0; }
+static int cc_running(void) { return find_process(CC_PROCESS) > 0; }
+static int file_exists(const char* path) { struct stat st; return stat(path, &st) == 0; }
+
+static int same_installed_stamp(void) {
+    FILE* f = fopen(STAMP_FILE, "r");
+    if (!f) return 0;
+    char buf[128] = {0};
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+    return !strcmp(buf, PLAYPOD_BUILD_STAMP);
+}
+
+static void write_installed_stamp(void) {
+    FILE* f = fopen(STAMP_FILE, "w");
+    if (!f) return;
+    fprintf(f, "%s\n", PLAYPOD_BUILD_STAMP);
+    fclose(f);
 }
 
 static int dial(int port, int timeout_s) {
@@ -83,6 +117,19 @@ static int player_running(void) {
     const int fd = dial(PLAYER_PORT, 1);
     if (fd >= 0) close(fd);
     return fd >= 0;
+}
+
+static void stop_old_player(void) {
+    pid_t pid = find_process(PLAYER_PROCESS);
+    if (pid <= 0) return;
+    (void)kill(pid, SIGTERM);
+    for (int i = 0; i < 20; ++i) {
+        if (find_process(PLAYER_PROCESS) <= 0 && !player_running()) return;
+        pause_ms(200);
+    }
+    pid = find_process(PLAYER_PROCESS);
+    if (pid > 0) (void)kill(pid, SIGKILL);
+    pause_ms(300);
 }
 
 static int write_all(int fd, const void* data, size_t size) {
@@ -120,7 +167,7 @@ static const struct bundled_file* bundled(const char* path) {
     return NULL;
 }
 
-static int plain_start_fds[2], plain_starts;
+static int plain_start_fds[3], plain_starts;
 
 // Newer loaders start a file by its path; older ones only take the ELF itself.
 static int start(const char* path) {
@@ -151,7 +198,7 @@ static int start(const char* path) {
     const struct bundled_file* file = bundled(path);
     fd = dial(LOADER_PORT, 8);
     if (fd < 0 || !file) return 0;
-    if (!write_all(fd, file->data, (size_t)(file->end - file->data)) || plain_starts == 2) { close(fd); return 0; }
+    if (!write_all(fd, file->data, (size_t)(file->end - file->data)) || plain_starts == 3) { close(fd); return 0; }
     (void)shutdown(fd, SHUT_WR);
     plain_start_fds[plain_starts++] = fd; // its output; closing it could stop the payload
     return 1;
@@ -165,23 +212,73 @@ static int wait_for(int (*ready)(void), int seconds) {
     return 0;
 }
 
+static int wait_cc_ready(pid_t old_shell, int seconds) {
+    for (int i = 0; i < seconds * 4; ++i) {
+        FILE* f = fopen(CC_STATE, "r");
+        if (f) {
+            char state[32] = {0};
+            int spid = 0;
+            int got = fscanf(f, "%31s %d", state, &spid);
+            fclose(f);
+            if (got >= 1 && !strcmp(state, "failed")) return 0;
+            if (got == 2 && !strcmp(state, "ready") && spid > 0) {
+                pid_t cur = find_process("SceShellUI");
+                if (cur == (pid_t)spid) {
+                    if (cur != old_shell) pause_ms(2000);
+                    return 1;
+                }
+            }
+        }
+        pause_ms(250);
+    }
+    return 0;
+}
+
 int main(void) {
     (void)signal(SIGPIPE, SIG_IGN);
-    if (card_running()) {
+    const int same_ver = same_installed_stamp();
+    if (same_ver && card_running() && player_running() && cc_running()) {
         notify("Play Pod is already running.\nHold L3 + R3 to open it.");
         return 0;
     }
+
+    const int upgrading = !same_ver && (card_running() || player_running() || cc_running());
+    if (upgrading && player_running()) stop_old_player();
+
     for (size_t i = 0; i < bundle_count; ++i)
         if (!install(&bundle[i])) {
             notify("Play Pod couldn't be installed.\nIs the PS5's storage full?");
             return 1;
         }
+    write_installed_stamp();
+
     if (!player_running() && (!start(PLAYER) || !wait_for(player_running, 20))) {
         notify("Play Pod's player couldn't start.\nRestart your PS5 and try again.");
         return 1;
     }
+    for (int i = 0; i < 20 && !file_exists(PHONE_KEY); ++i) pause_ms(250);
+
+    // Optional native Control Center Music Card hook. If unsupported on this FW,
+    // Play Pod still starts its L3 + R3 overlay normally.
+    int cc_ready = 0;
+    if (bundled(CC_CARD)) {
+        pid_t old_shell = find_process("SceShellUI");
+        (void)unlink(CC_STATE);
+        if (upgrading) {
+            int fd = open(CC_FORCE_RELOAD, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) close(fd);
+        }
+        if (start(CC_CARD)) cc_ready = wait_cc_ready(old_shell, 35);
+    }
+
+    // If SceShellUI just reloaded, wait for any departing old overlay service to exit
+    // before launching the fresh overlay against the new SceShellUI PID.
+    if (upgrading) {
+        for (int i = 0; i < 40 && card_running(); ++i) pause_ms(250);
+    }
+
     pause_ms(1000);
-    if (!start(CARD) || !wait_for(card_running, 20)) {
+    if (!card_running() && (!start(CARD) || !wait_for(card_running, 20))) {
         notify("Play Pod couldn't start.\nRestart your PS5 and try again.");
         return 1;
     }
@@ -191,7 +288,8 @@ int main(void) {
         notify("Play Pod couldn't start.\nRestart your PS5 and try again.");
         return 1;
     }
-    notify("Play Pod is ready.\nHold L3 + R3 to open it.");
+    if (cc_ready) notify("Play Pod is ready.\nHold L3 + R3 or use the Control Center Music card.");
+    else notify("Play Pod is ready.\nHold L3 + R3 to open it.");
     for (int i = 0; i < plain_starts; ++i) {
         char ignored[512];
         ssize_t n;

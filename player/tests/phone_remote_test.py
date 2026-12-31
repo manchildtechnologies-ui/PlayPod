@@ -153,6 +153,45 @@ def main():
             assert os.stat(config).st_mode & 0o77 == 0, "music.conf was left readable by others"
             print("PASS: phone browses, searches and plays from SMB folders")
 
+            def card_call(method, path, ckey=None, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", PHONE, timeout=5)
+                headers = {"X-PlayPod-Card": ckey} if ckey else {}
+                if body is not None:
+                    headers["Content-Type"] = "text/plain"
+                conn.request(method, path, body=body, headers=headers)
+                reply = conn.getresponse()
+                raw = reply.read()
+                conn.close()
+                return reply.status, raw, reply
+
+            assert card_call("GET", "/card/status")[0] == 401
+            assert card_call("GET", "/card/status", "0" * 16)[0] == 401
+            assert card_call("GET", "/card/art?k=" + "0" * 16)[0] == 401
+            cstatus, cbody, _ = card_call("GET", "/card/status", key)
+            assert cstatus == 200, (cstatus, cbody)
+            cjson = json.loads(cbody)
+            assert cjson["vol"] == 35 and cjson["queue"] == 1 and cjson["cover"] == "default"
+            assert card_call("POST", "/card/cmd?op=volume&v=42", key)[0] == 200
+            assert json.loads(card_call("GET", "/card/status", key)[1])["vol"] == 42
+            assert card_call("POST", "/card/cmd?op=toggle", key)[0] == 200
+            assert card_call("POST", "/card/log", key, body=b"hello control center\n")[0] == 200
+            assert "hello control center" in open(os.path.join(runtime, "cc-card.log"), encoding="utf-8").read()
+            # Fallback icon, Neon PlayPod icon, and card background endpoints
+            os.makedirs(os.path.join(runtime, "assets"), exist_ok=True)
+            assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "overlay", "assets", "music")
+            for fname in ("icon-note.png", "icon-playpod.png", "card-bg.png"):
+                open(os.path.join(runtime, "assets", fname), "wb").write(open(os.path.join(assets_dir, fname), "rb").read())
+            for url in (f"/card/art?k={key}&v=default", f"/card/icon?k={key}", f"/card/bg?k={key}"):
+                astatus, abody, areply = card_call("GET", url)
+                assert astatus == 200 and abody[:8] == b"\x89PNG\r\n\x1a\n" and areply.getheader("Content-Type") == "image/png", url
+            istatus, ibody, _ = call("GET", "/icon.png")
+            assert istatus == 200 and ibody[:8] == b"\x89PNG\r\n\x1a\n"
+            assert card_call("POST", "/card/cmd?op=cc_lyrics&v=0", key)[0] == 200
+            assert json.loads(card_call("GET", "/card/status", key)[1])["cc_lyrics"] == 0
+            assert card_call("POST", "/card/cmd?op=cc_lyrics&v=1", key)[0] == 200
+            assert json.loads(card_call("GET", "/card/status", key)[1])["cc_lyrics"] == 1
+            print("PASS: loopback Control Center /card/* API works and requires the key")
+
             for path in ("/api/browse?kind=folders&q=../x", "/api/browse?kind=folders&q=%2e%2e%2fx"):
                 assert call("GET", path, key)[0] == 502
             for path in ("/api/art/../../phone.key", "/phone.key", "/../phone.key", "/api/art/%2e%2e", "/api/art/" + "0" * 16, "/api/cover"):

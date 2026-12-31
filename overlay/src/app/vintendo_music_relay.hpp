@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -18,6 +19,16 @@ inline constexpr std::uint8_t version = 2;
 inline constexpr std::uint8_t control_play = 0x01;
 inline constexpr std::uint8_t control_mic = 0x02;
 inline constexpr std::uint8_t control_drain = 0x80;
+// One-shot relay status. The player pauses and waits for explicit Play.
+inline constexpr std::uint8_t status_speaker_lost = 0x08;
+// Session preference shared by the card and audio thread, including while hidden.
+inline std::atomic<bool> controller_only{false};
+inline std::atomic<bool> speaker_blocked{false};
+inline std::atomic<unsigned> haptic_level{0}; // Off, Light, Medium, Strong
+inline std::atomic<bool> haptic_unavailable{false};
+inline std::atomic<unsigned> light_mode{0}; // Off, Beats, Flow
+inline std::atomic<bool> light_unavailable{false};
+inline std::atomic<bool> intro_audio_active{false};
 inline constexpr char key_path[] = VINTENDO_MUSIC_RELAY_KEY_PATH;
 
 inline void make_hello(const char key[key_size], std::uint8_t out[hello_size]) {

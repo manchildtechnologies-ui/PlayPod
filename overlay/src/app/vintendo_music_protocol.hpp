@@ -13,9 +13,7 @@
 namespace vintendo::music::ipc {
 
 inline constexpr std::uint32_t signature = 0x31544d56; // VMT1, little-endian
-// Version 3 added the current synchronized lyric line to Status. Version 4 adds
-// the previous and next lines so the card can show lyric context. Keep the VMT1
-// magic stable; the version prevents mismatched worker/daemon status layouts.
+// GetBandInfo is an optional operation. Existing v4 messages keep their layout.
 inline constexpr std::uint16_t version = 4;
 inline constexpr std::uint16_t port = 9132;
 inline constexpr std::size_t max_payload = 8192;
@@ -26,8 +24,13 @@ enum class Operation : std::uint16_t {
     Status = 1, Play, Pause, TogglePlayback, Next, Previous, SetVolume,
     SetShuffle, SetRepeat, Seek, RefreshLibrary, BrowseArtists, BrowseAlbums,
     BrowsePlaylists, BrowseTracks, PlayTrack, BrowseFolders,
-    WeatherStatus, WeatherSetZip, GetShare, SaveShare
+    WeatherStatus, WeatherSetZip, GetShare, SaveShare, SetAirPlay, GetBandInfo
 };
+// Formerly two reserved bytes. Zero means an older / non-receiver player.
+inline constexpr std::uint16_t air_off=1, air_starting=2, air_ready=3, air_failed=4, air_pin_base=10000;
+inline bool air_enabled(std::uint16_t state){
+    return state==air_starting || state==air_ready || state>=air_pin_base;
+}
 enum class ItemKind : std::uint8_t { Track = 0, Folder = 1 };
 enum class Playback : std::uint8_t { Unavailable, Stopped, Loading, Playing, Paused, Error };
 enum class Repeat : std::uint8_t { Off, All, One };
@@ -61,7 +64,7 @@ struct Status {
     std::uint8_t shuffle = 0;
     std::uint8_t independent_volume = 0;
     LyricsState lyrics_state = LyricsState::Unavailable;
-    std::uint8_t reserved[2]{};
+    std::uint16_t airplay = 0;
     std::uint32_t queue_index = 0;
     std::uint32_t queue_count = 0;
     std::uint32_t library_count = 0;
@@ -154,6 +157,17 @@ struct ShareSettings {
     char password[128]{};
     char message[112]{};
 };
+enum class BandInfoState : std::uint8_t { Empty, Loading, Ready, NotFound, Failed };
+struct BandInfo {
+    BandInfoState state=BandInfoState::Empty;
+    std::uint8_t reserved[3]{};
+    std::uint32_t revision=0;
+    char artist[80]{};
+    char portrait[152]{};
+    std::uint32_t first=0,total=0;
+    char lines[13][128]{};
+    char article_url[256]{};
+};
 #pragma pack(pop)
 
 inline bool valid(const Header& h, Kind expected, std::uint32_t id) {
@@ -178,6 +192,7 @@ static_assert(sizeof(Status) == 956);
 static_assert(sizeof(Status) <= max_payload);
 static_assert(sizeof(ShareSettings) <= max_payload);
 static_assert(sizeof(WeatherStatus) <= max_payload);
+static_assert(sizeof(BandInfo) <= max_payload);
 static_assert(sizeof(Page) <= max_payload);
 
 // Folder thumbnails. The daemon caches one picture per SMB folder (the relative

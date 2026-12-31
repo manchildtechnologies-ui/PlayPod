@@ -10,6 +10,7 @@
 constexpr std::size_t kPhoneRequestMax=8192,kPhonePictureMax=8u*1024u*1024u;
 constexpr unsigned kPhonePage=60;
 char g_phone_key[17]{};
+std::atomic<bool> g_cc_lyrics{true};
 
 bool load_phone_key(){
     char path[320];std::snprintf(path,sizeof path,"%s/phone.key",g_runtime_root);
@@ -103,22 +104,26 @@ std::string phone_param(const std::string& query,const char* name){
     }
     return {};
 }
-void phone_reply(int fd,const char* status,const char* type,const std::string& body){
+void phone_reply_cached(int fd,const char* status,const char* type,const std::string& body,bool cache){
     char head[640];
     const int n=std::snprintf(head,sizeof head,
-        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n"
+        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: %s\r\n"
         "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-        "connect-src 'self'; img-src blob: data:\r\nConnection: close\r\n\r\n",status,type,body.size());
+        "connect-src 'self'; img-src 'self' blob: data:\r\nConnection: close\r\n\r\n",
+        status,type,body.size(),cache?"private, max-age=3600":"no-store");
     if(n>0&&std::size_t(n)<sizeof head&&write_all(fd,head,std::size_t(n)))(void)write_all(fd,body.data(),body.size());
     (void)::shutdown(fd,SHUT_WR);
+}
+void phone_reply(int fd,const char* status,const char* type,const std::string& body){
+    phone_reply_cached(fd,status,type,body,false);
 }
 void phone_json(int fd,const std::string& body){phone_reply(fd,"200 OK","application/json; charset=utf-8",body);}
 void phone_fail(int fd,const char* status,const char* message){
     std::string body="{";json_field(body,"error",message);body+="}";
     phone_reply(fd,status,"application/json; charset=utf-8",body);
 }
-void phone_picture(int fd,const char* path){
+bool phone_send_picture(int fd,const char* path,bool cache){
     struct stat st{};std::string data;bool png=false;
     const int in=::open(path,O_RDONLY);
     if(in>=0&&::fstat(in,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>0&&std::size_t(st.st_size)<=kPhonePictureMax){
@@ -127,9 +132,13 @@ void phone_picture(int fd,const char* path){
         data.resize(got);
     }
     if(in>=0)::close(in);
-    if(data.empty()||!vintendo::music::art::picture_magic(reinterpret_cast<const std::uint8_t*>(data.data()),data.size(),&png)){
-        phone_fail(fd,"404 Not Found","No picture");return;}
-    phone_reply(fd,"200 OK",png?"image/png":"image/jpeg",data);
+    if(data.empty()||!vintendo::music::art::picture_magic(reinterpret_cast<const std::uint8_t*>(data.data()),data.size(),&png))
+        return false;
+    phone_reply_cached(fd,"200 OK",png?"image/png":"image/jpeg",data,cache);
+    return true;
+}
+void phone_picture(int fd,const char* path){
+    if(!phone_send_picture(fd,path,false))phone_fail(fd,"404 Not Found","No picture");
 }
 
 // ---- API ----
@@ -158,12 +167,14 @@ void phone_command(int fd,const std::string& query){
     ipc::Operation operation;
     if(op=="play")operation=ipc::Operation::Play;
     else if(op=="pause")operation=ipc::Operation::Pause;
+    else if(op=="toggle")operation=ipc::Operation::TogglePlayback;
     else if(op=="next")operation=ipc::Operation::Next;
     else if(op=="previous")operation=ipc::Operation::Previous;
     else if(op=="volume")operation=ipc::Operation::SetVolume;
     else if(op=="shuffle")operation=ipc::Operation::SetShuffle;
     else if(op=="repeat")operation=ipc::Operation::SetRepeat;
     else if(op=="refresh")operation=ipc::Operation::RefreshLibrary;
+    else if(op=="cc_lyrics"){g_cc_lyrics.store(value!=0,std::memory_order_release);phone_json(fd,"{\"ok\":1}");return;}
     else if(op=="seek"){operation=ipc::Operation::Seek;payload.position_ms=value>86400000ULL?86400000ULL:value;}
     else{phone_fail(fd,"400 Bad Request","Unknown command");return;}
     phone_result(fd,apply_command(operation,payload));
@@ -245,18 +256,113 @@ void phone_play(int fd,const std::string& query,PhoneFolder& cache){
     }
     phone_result(fd,result);
 }
-bool phone_authorized(const std::string& head){
-    static constexpr char name[]="\r\nx-vintendo-key:";
+bool phone_key_equals(const char* value,std::size_t len){
+    if(len!=16)return false;
+    unsigned diff=0;
+    for(unsigned i=0;i<16;i++)diff|=static_cast<unsigned char>(value[i])^static_cast<unsigned char>(g_phone_key[i]);
+    return diff==0;
+}
+bool phone_header_key_ok(const std::string& head,const char* header_line,std::size_t header_len){
     for(std::size_t at=0;(at=head.find("\r\n",at))!=std::string::npos;at+=2){
-        if(::strncasecmp(head.c_str()+at,name,sizeof name-1))continue;
-        std::size_t v=at+sizeof name-1;while(v<head.size()&&head[v]==' ')++v;
-        unsigned diff=0;
-        for(unsigned i=0;i<16;i++)diff|=static_cast<unsigned char>(v+i<head.size()?head[v+i]:0)^static_cast<unsigned char>(g_phone_key[i]);
-        return diff==0&&head.compare(v+16,2,"\r\n")==0;
+        if(::strncasecmp(head.c_str()+at,header_line,header_len))continue;
+        std::size_t v=at+header_len;while(v<head.size()&&head[v]==' ')++v;
+        return v+18<=head.size()&&phone_key_equals(head.c_str()+v,16)&&head.compare(v+16,2,"\r\n")==0;
     }
     return false;
 }
-void phone_handle(int fd,const std::string& head,PhoneFolder& cache){
+bool phone_authorized(const std::string& head){
+    static constexpr char name[]="\r\nx-vintendo-key:";
+    return phone_header_key_ok(head,name,sizeof name-1);
+}
+bool card_authorized(const std::string& head){
+    static constexpr char name[]="\r\nx-playpod-card:";
+    return phone_header_key_ok(head,name,sizeof name-1);
+}
+std::size_t phone_content_length(const std::string& head){
+    static constexpr char name[]="\r\ncontent-length:";
+    for(std::size_t at=0;(at=head.find("\r\n",at))!=std::string::npos;at+=2){
+        if(::strncasecmp(head.c_str()+at,name,sizeof name-1))continue;
+        std::size_t v=at+sizeof name-1;while(v<head.size()&&head[v]==' ')++v;
+        const unsigned long len=std::strtoul(head.c_str()+v,nullptr,10);
+        return len>4096?4096:std::size_t(len);
+    }
+    return 0;
+}
+void card_status(int fd){
+    ipc::Status s{};pthread_mutex_lock(&g_mutex);s=g_status;pthread_mutex_unlock(&g_mutex);
+    static constexpr const char* states[]{"unavailable","stopped","loading","playing","paused","error"};
+    static constexpr const char* sources[]{"none","internal","usb","smb","airplay"};
+    const auto state=static_cast<unsigned>(s.playback),src=static_cast<unsigned>(s.source);
+    std::string out="{";
+    json_field(out,"state",states[state<6?state:0]);
+    json_field(out,"source",sources[src<5?src:0]);
+    json_field(out,"id",s.track_id);json_field(out,"title",s.title);json_field(out,"artist",s.artist);json_field(out,"album",s.album);
+    json_field(out,"line",s.lyric_line);json_field(out,"prev",s.lyric_previous);json_field(out,"next",s.lyric_next);
+    json_field(out,"lyrics",static_cast<unsigned>(s.lyrics_state));
+    json_field(out,"cc_lyrics",static_cast<std::uint64_t>(g_cc_lyrics.load(std::memory_order_acquire)?1:0));
+    json_field(out,"pos",s.position_ms);json_field(out,"dur",s.duration_ms);
+    json_field(out,"vol",s.independent_volume);json_field(out,"shuffle",s.shuffle);
+    json_field(out,"repeat",static_cast<unsigned>(s.repeat));
+    json_field(out,"airplay",static_cast<std::uint64_t>(s.airplay));
+    json_field(out,"rev",s.status_revision);
+    char cover[16]{};
+    if(s.artwork_path[0])std::snprintf(cover,sizeof cover,"%08x",track_hash(s.artwork_path));
+    else std::snprintf(cover,sizeof cover,"%s",s.source==ipc::Source::Stream?"airplay":"default");
+    json_field(out,"cover",cover);
+    json_field(out,"queue",s.queue_count);
+    out+="}";
+    phone_json(fd,out);
+}
+void card_icon(int fd){
+    char icon_path[384];
+    std::snprintf(icon_path,sizeof icon_path,"%s/music/assets/icon-playpod.png",g_runtime_root);
+    if(phone_send_picture(fd,icon_path,true))return;
+    std::snprintf(icon_path,sizeof icon_path,"%s/assets/icon-playpod.png",g_runtime_root);
+    if(phone_send_picture(fd,icon_path,true))return;
+    phone_fail(fd,"404 Not Found","No icon");
+}
+void card_bg(int fd){
+    char bg_path[384];
+    std::snprintf(bg_path,sizeof bg_path,"%s/music/assets/card-bg.png",g_runtime_root);
+    if(phone_send_picture(fd,bg_path,true))return;
+    std::snprintf(bg_path,sizeof bg_path,"%s/assets/card-bg.png",g_runtime_root);
+    if(phone_send_picture(fd,bg_path,true))return;
+    phone_fail(fd,"404 Not Found","No background");
+}
+void card_art(int fd){
+    char art[sizeof g_status.artwork_path]{};ipc::Source src=ipc::Source::None;
+    pthread_mutex_lock(&g_mutex);
+    std::snprintf(art,sizeof art,"%s",g_status.artwork_path);src=g_status.source;
+    pthread_mutex_unlock(&g_mutex);
+    if(art[0]&&phone_send_picture(fd,art,true))return;
+    char fallback[384];
+    std::snprintf(fallback,sizeof fallback,"%s/music/assets/icon-playpod.png",g_runtime_root);
+    if(phone_send_picture(fd,fallback,true))return;
+    const char* icon=src==ipc::Source::Stream?"icon-airplay.png":"icon-note.png";
+    std::snprintf(fallback,sizeof fallback,"%s/music/assets/%s",g_runtime_root,icon);
+    if(phone_send_picture(fd,fallback,true))return;
+    std::snprintf(fallback,sizeof fallback,"%s/assets/%s",g_runtime_root,icon);
+    if(phone_send_picture(fd,fallback,true))return;
+    phone_fail(fd,"404 Not Found","No picture");
+}
+void card_log_append(int fd,const std::string& body){
+    char path[360];std::snprintf(path,sizeof path,"%s/cc-card.log",g_runtime_root);
+    struct stat st{};
+    if(::stat(path,&st)==0&&st.st_size>256*1024){
+        char old[368];std::snprintf(old,sizeof old,"%s.old",path);
+        (void)::rename(path,old);
+    }
+    FILE* f=std::fopen(path,"a");
+    if(f){
+        const std::size_t n=body.size()>2048?2048:body.size();
+        std::fprintf(f,"[%llu] ",static_cast<unsigned long long>(mono_ms()));
+        if(n)(void)std::fwrite(body.data(),1,n,f);
+        if(!n||body[n-1]!='\n')std::fputc('\n',f);
+        std::fclose(f);
+    }
+    phone_json(fd,"{\"ok\":1}");
+}
+void phone_handle(int fd,const std::string& head,const std::string& body,bool loopback,PhoneFolder& cache){
     const std::size_t a=head.find(' '),b=a==std::string::npos?a:head.find(' ',a+1);
     if(b==std::string::npos||b>head.find("\r\n")){phone_fail(fd,"400 Bad Request","Bad request");return;}
     const std::string method=head.substr(0,a),target=head.substr(a+1,b-a-1);
@@ -264,6 +370,24 @@ void phone_handle(int fd,const std::string& head,PhoneFolder& cache){
     const std::string path=target.substr(0,mark),query=mark==std::string::npos?std::string():target.substr(mark+1);
     const bool get=method=="GET",post=method=="POST";
     if(get&&path=="/"){phone_reply(fd,"200 OK","text/html; charset=utf-8",kPhoneHtml);return;}
+    if(get&&path=="/icon.png"){card_icon(fd);return;}
+    if(path.compare(0,6,"/card/")==0){
+        if(!loopback){phone_fail(fd,"403 Forbidden","Loopback only");return;}
+        if(get&&(path=="/card/art"||path=="/card/icon"||path=="/card/bg")){
+            const std::string key=phone_param(query,"k");
+            if(!phone_key_equals(key.c_str(),key.size())){phone_fail(fd,"401 Unauthorized","Unauthorized");return;}
+            if(path=="/card/icon")card_icon(fd);
+            else if(path=="/card/bg")card_bg(fd);
+            else card_art(fd);
+            return;
+        }
+        if(!card_authorized(head)){phone_fail(fd,"401 Unauthorized","Unauthorized");return;}
+        if(get&&path=="/card/status")card_status(fd);
+        else if(post&&path=="/card/cmd")phone_command(fd,query);
+        else if(post&&path=="/card/log")card_log_append(fd,body);
+        else phone_fail(fd,"404 Not Found","Not found");
+        return;
+    }
     if(path.compare(0,5,"/api/")){phone_fail(fd,"404 Not Found","Not found");return;}
     if(!phone_authorized(head)){phone_fail(fd,"401 Unauthorized","Scan the QR code on the TV");return;}
     if(get&&path=="/api/status")phone_status(fd);
@@ -282,7 +406,7 @@ void phone_handle(int fd,const std::string& head,PhoneFolder& cache){
     else phone_fail(fd,"404 Not Found","Not found");
 }
 
-struct PhoneConn { int fd;std::uint64_t opened_ms;std::string in; };
+struct PhoneConn { int fd;std::uint64_t opened_ms;bool loopback;std::string in; };
 int phone_listen(){
     const int fd=::socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;
     int yes=1;(void)::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);
@@ -315,8 +439,13 @@ void* phone_main(void*){
                 if(n>0){
                     c.in.append(buffer.data(),std::size_t(n));
                     const std::size_t end=c.in.find("\r\n\r\n");
-                    if(end!=std::string::npos){c.in.resize(end+4);phone_handle(c.fd,c.in,cache);done=true;}
-                    else if(c.in.size()>kPhoneRequestMax)done=true;
+                    if(end!=std::string::npos){
+                        const std::string head=c.in.substr(0,end+4);
+                        const std::size_t want=phone_content_length(head);
+                        if(c.in.size()>=end+4+want){
+                            phone_handle(c.fd,head,c.in.substr(end+4,want),c.loopback,cache);done=true;
+                        }else if(c.in.size()>kPhoneRequestMax+4096)done=true;
+                    }else if(c.in.size()>kPhoneRequestMax)done=true;
                 }else if(n==0||(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR))done=true;
             }
             if(done){::close(c.fd);c.fd=-1;}
@@ -334,7 +463,8 @@ void* phone_main(void*){
 #ifdef SO_NOSIGPIPE
                     (void)::setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof one);
 #endif
-                    conns.push_back({fd,mono_ms(),{}});
+                    const bool loopback=(ntohl(peer.sin_addr.s_addr)>>24)==127;
+                    conns.push_back({fd,mono_ms(),loopback,{}});
                 }
             }else if(errno==EBADF||errno==EINVAL||errno==ENOTSOCK){::close(listener);listener=-1;}
         }

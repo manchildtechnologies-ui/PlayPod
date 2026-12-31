@@ -130,11 +130,12 @@ enum Function:unsigned {RootDomain,ThreadAttach,ThreadDetach,AssemblyOpen,Assemb
     // status (games that can pause, pause), and controller focus (Request::shell_app).
     RunningBigApp,SetImposeStatus,SetControllerFocus,
     // Audio probe and Service relay; appended so required boundaries stay fixed.
-    AudioOutInit,AudioOutOpen,AudioOutOutput,AudioOutClose,AudioInOpen,AudioInInput,AudioInClose,UserGetForegroundUser,
+    AudioOutInit,AudioOutOpen,AudioOutOutput,AudioOutOutputs,AudioOutGetPortState,AudioOutClose,AudioInOpen,AudioInInput,AudioInClose,UserGetForegroundUser,
     // Optional relay calls: never introduce strong worker imports.
     RelayThreadCreate,RelayThreadJoin,RelaySocket,RelayConnect,RelaySend,RelayRecv,RelayPoll,RelaySetSockOpt,RelayError,RelayFcntl,RelayGetSockOpt,
     // Optional Mono byte-array operations for dynamic PUI texture uploads.
     MonoGetByteClass,MonoArrayNew,MonoArrayAddrWithSize,
+    PadGetHandle,PadOpen,PadClose,PadSetLightBar,PadResetLightBar,
     FunctionCount};
 constexpr bool optional(unsigned i){return i==ClassValueSize||i>=RunningBigApp;}
 inline constexpr const char* symbols[FunctionCount]={"mono_get_root_domain","mono_thread_attach","mono_thread_detach",
@@ -148,10 +149,11 @@ inline constexpr const char* symbols[FunctionCount]={"mono_get_root_domain","mon
     "mono_field_get_name","mono_field_get_type","mono_field_get_offset","mono_class_get_properties","mono_property_get_name",
     "mono_class_get_methods","mono_method_get_name",
     "mono_class_value_size","sceSystemServiceGetAppIdOfRunningBigApp","sceShellCoreUtilSetImposeStatusFlag","sceLncUtilSetControllerFocus",
-    "sceAudioOutInit","sceAudioOutOpen","sceAudioOutOutput","sceAudioOutClose",
+    "sceAudioOutInit","sceAudioOutOpen","sceAudioOutOutput","sceAudioOutOutputs","sceAudioOutGetPortState","sceAudioOutClose",
     "sceAudioInOpen","sceAudioInInput","sceAudioInClose","sceUserServiceGetForegroundUser",
     "pthread_create","pthread_join","socket","connect","send","recv","poll","setsockopt","__error","fcntl","getsockopt",
-    "mono_get_byte_class","mono_array_new","mono_array_addr_with_size"};
+    "mono_get_byte_class","mono_array_new","mono_array_addr_with_size",
+    "scePadGetHandle","scePadOpen","scePadClose","scePadSetLightBar","scePadResetLightBar"};
 // Service is Widget without the 60 s window: it runs while the loader keeps
 // keepalive.bin fresh (Keepalive), and tears down within seconds when it stops.
 enum class Mode:std::uint32_t {Resolve=0,Observe=1,Widget=2,Input=3,Service=5,AudioProbe=6};

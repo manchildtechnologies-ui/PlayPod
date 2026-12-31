@@ -5,6 +5,7 @@
 #include "../../src/voice_relay.h"
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -57,21 +58,44 @@ static void hook_diagnostics(){
     for(auto& c:counters){c.in=0;c.out=0;c.stage=0;}
     last_upd_ms=0;logs.clear();
 }
-static unsigned personal_opens,main_opens,closes, mic_opens;
+static unsigned personal_opens,main_opens,closes, mic_opens,speaker_opens,speaker_writes;
+static int speaker_rc=19,query_rc,write_rc;
+static int vibration_rc=20,pair_rc;
+static unsigned vibration_opens,vibration_closes,paired,solo;
+static RelayWorker::PortState route{};
+static int query(int handle,RelayWorker::PortState* state){
+    assert(handle==19);*state=route;return query_rc;
+}
+static int speaker_output(int handle,const void* data){
+    assert(handle==19);
+    const auto* mono=static_cast<const std::int16_t*>(data);
+    if(!mono[0]){
+        for(unsigned i=0;i<256;i++)assert(!mono[i]);
+        return write_rc;
+    }
+    assert(mono[0]==32767&&mono[1]==-32768&&mono[2]==0&&mono[255]==2500);
+    ++speaker_writes;return write_rc;
+}
 static int mic_close_failures, mic_open_result = 23;
 static std::vector<std::uint8_t> sent;
 static int user_rc,foreground_user,personal_rc,main_rc;
 static int init(){return 0;}
 static int foreground(int* user){*user=foreground_user;return user_rc;}
 static int open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
-    assert(index==0&&grain==256&&rate==48000&&format==1);
+    assert(index==0&&grain==256&&rate==48000);
+    if(type==4){assert(user==foreground_user&&format==0);++speaker_opens;return speaker_rc;}
+    assert(format==1);
+    if(type==10){assert(user==foreground_user);++vibration_opens;return vibration_rc;}
     if(type==3){assert(user==foreground_user);++personal_opens;return personal_rc;}
     assert(type==0&&user==0xff);++main_opens;return main_rc;
 }
-static int close(int handle){assert(handle==17||handle==18);++closes;return 0;}
+static int close(int handle){
+    if(handle==20){++vibration_closes;return 0;}
+    assert(handle==17||handle==18||handle==19);++closes;return 0;
+}
 static ssize_t send(int,const void* bytes,size_t n,int){
     auto* frame=static_cast<const std::uint8_t*>(bytes);
-    assert((n==4&&frame[0]=='S'&&frame[1]==relay_worker.status()) || (n==8&&frame[0]=='A'));
+    assert((n==4&&frame[0]=='S'&&(frame[1]&~vintendo::music::relay::status_speaker_lost)==relay_worker.status()) || (n==8&&frame[0]=='A'));
     sent.insert(sent.end(),frame,frame+n);return ssize_t(n);
 }
 static void ports(){
@@ -103,6 +127,197 @@ static void ports(){
     r.wanted=0;assert(r.update_audio()&&r.out==-1);
     r.wanted=1;assert(r.update_audio()&&r.out==18&&personal_opens==0);
     r.close_audio();r.fd=-1;
+}
+static void controller_output(){
+    using namespace vintendo::music::relay;
+    auto& r=relay_worker;
+    request.functions[AudioOutGetPortState]=reinterpret_cast<std::uintptr_t>(query);
+    request.functions[AudioOutOutput]=reinterpret_cast<std::uintptr_t>(speaker_output);
+    r.fd=42;r.wanted=1;main_opens=closes=0;foreground_user=7;user_rc=0;
+    assert(r.update_audio()&&r.out==18);
+    std::int16_t pcm[512]{};
+    auto fill=[&](){
+        pcm[0]=pcm[1]=32767;pcm[2]=pcm[3]=-32768;
+        pcm[4]=-75;pcm[5]=75;pcm[510]=4000;pcm[511]=1000;
+    };
+    controller_only=true;
+    assert(r.write_playback(pcm)&&speaker_writes==0); // switch between render and submit
+    assert(r.update_audio()&&r.out==19&&closes==1&&speaker_opens==1);
+    // Reproduce the exact first state seen after opening PADSPK on 13.60.
+    route.outputs=0x84;route.channels=1;
+    assert(r.write_playback(pcm)&&!r.logged_speaker_audio&&r.wanted==1);
+    for(unsigned block=0;block<256;++block){
+        fill();
+        assert(r.write_playback(pcm)&&r.wanted==1&&r.out==19&&!speaker_blocked);
+    }
+    assert(speaker_writes==256&&r.logged_speaker_audio);
+    route.outputs=4;fill();
+    assert(r.write_playback(pcm)&&speaker_writes==257&&!speaker_blocked);
+    constexpr unsigned rejected[]={5,0,0x40,0x80,0x85,0x86,0xc4,0x8c,0x104};
+    for(unsigned mask:rejected){
+        r.wanted=1;route.outputs=mask;fill();
+        assert(r.update_audio()&&r.write_playback(pcm));
+        assert(speaker_blocked&&r.out<0&&!r.wanted&&speaker_writes==257);
+        assert(main_opens==1&&personal_opens==0);
+    }
+    enum Failure { Stereo, Query, Write, Open, UserLookup, InvalidUser, MissingQuery };
+    for(auto test:{Stereo,Query,Write,Open,UserLookup,InvalidUser,MissingQuery}){
+        r.wanted=1;r.audio.count=32;fill();
+        route.outputs=0x84;
+        route.channels=test==Stereo?2:1;query_rc=test==Query?-1:0;
+        write_rc=test==Write?-1:0;speaker_rc=test==Open?-1:19;
+        user_rc=test==UserLookup?-1:0;foreground_user=test==InvalidUser?-1:7;
+        if(test==MissingQuery)request.functions[AudioOutGetPortState]=0;
+        assert(r.update_audio());
+        if(r.out>=0)assert(r.write_playback(pcm));
+        assert(speaker_blocked&&controller_only&&r.out<0&&!r.audio.count&&!r.wanted);
+        assert(sent[sent.size()-3]==status_speaker_lost);
+        assert(r.update_audio()&&r.out<0&&main_opens==1&&personal_opens==0);
+    }
+    assert(speaker_writes==258);
+    request.functions[AudioOutGetPortState]=reinterpret_cast<std::uintptr_t>(query);
+    r.wanted=1;fill();
+    assert(r.update_audio()&&r.write_playback(pcm)&&!speaker_blocked);
+    controller_only=false;
+    assert(r.update_audio()&&r.out==18&&main_opens==2);
+    r.close_audio();r.fd=-1;r.wanted=0;
+    puts("PASS: 13.60 PADSPK 0x84 for 256 blocks, 0x04, mono mix, unsafe routes, loss and retry without fallback");
+}
+static void haptic_filter(){
+    auto peak=[](int hz,unsigned level){
+        MusicHaptics filter{};
+        std::int16_t pcm[512]{},motors[512]{};
+        int maximum=0,tail=0;
+        for(int block=0;block<120;++block){
+            for(int i=0;i<256;++i)
+                pcm[2*i]=std::int16_t(24000*std::sin((256*block+i)*hz*6.28318530718/48000));
+            filter.render(pcm,motors,level);
+            for(unsigned i=0;i<256;++i){
+                assert(!motors[i*2+1]);
+                const int a=std::abs(int(motors[i*2]));
+                assert(a<=20500);
+                maximum=std::max(maximum,a);
+                if(block>=100)tail=std::max(tail,a);
+            }
+        }
+        std::fill_n(pcm,512,0);
+        for(int i=0;i<60;i++)filter.render(pcm,motors,level);
+        for(auto x:motors)assert(x==0);
+        if(level&&hz==80)assert(maximum>tail);
+        return maximum;
+    };
+    int light=peak(80,1),medium=peak(80,2),strong=peak(80,3);
+    assert(peak(80,0)==0&&light>0&&light<medium&&medium<strong);
+    assert(peak(4000,3)<strong/10);
+    puts("PASS: haptic bass response, attack emphasis, independent grips, limits and silence");
+}
+static int paired_output(RelayWorker::OutputBlock* blocks,unsigned n){
+    assert(n==2&&blocks[1].handle==20&&blocks[0].handle==relay_worker.out);
+    auto* pcm=static_cast<const std::int16_t*>(blocks[0].samples);
+    assert(pcm[0]==(relay_worker.speaker?6000:12000));
+    auto* motors=static_cast<const std::int16_t*>(blocks[1].samples);
+    bool felt=false;
+    for(unsigned i=0;i<256;++i){assert(!motors[2*i+1]);felt|=motors[2*i]!=0;}
+    assert(felt);++paired;return pair_rc;
+}
+static int solo_output(int handle,const void* data){
+    assert(handle==19&&static_cast<const std::int16_t*>(data)[0]==6000);
+    ++solo;return 0;
+}
+static void music_vibration(){
+    using namespace vintendo::music::relay;
+    auto& r=relay_worker;
+    const auto saved=request;
+    request.functions[AudioOutOutputs]=reinterpret_cast<std::uintptr_t>(paired_output);
+    request.functions[AudioOutOutput]=reinterpret_cast<std::uintptr_t>(solo_output);
+    r.fd=42;r.wanted=1;controller_only=true;haptic_level=0;
+    auto write=[&](){
+        std::int16_t pcm[512]{};
+        for(unsigned i=0;i<256;++i)pcm[2*i]=12000;
+        assert(r.update_audio()&&r.write_playback(pcm));
+    };
+    write();assert(!vibration_opens&&solo==1);
+    haptic_level=1;write();assert(paired==1&&vibration_opens==1);
+    haptic_level=3;write();assert(paired==2&&vibration_opens==1);
+    haptic_level=0;write();assert(vibration_closes==1&&solo==2);
+    vibration_rc=-1;haptic_level=1;write();write();
+    assert(vibration_opens==2&&haptic_unavailable&&solo==4&&r.out==19);
+    vibration_rc=20;pair_rc=-1;haptic_level=2;write();
+    assert(haptic_unavailable&&r.vibration<0&&solo==5&&r.out==19);
+    pair_rc=0;haptic_level=3;write();assert(!haptic_unavailable&&r.vibration==20);
+    controller_only=false;write();assert(r.out==18&&r.vibration==20);
+    r.wanted=0;assert(r.update_audio()&&r.vibration<0&&r.out<0);
+    r.wanted=1;controller_only=true;write();
+    route.outputs=5;write();assert(r.vibration<0&&r.out<0&&speaker_blocked);
+    route.outputs=0x84;speaker_blocked=false;r.wanted=1;
+    request.functions[AudioOutOutputs]=0;write();
+    assert(haptic_unavailable&&r.out==19&&solo==6);
+    haptic_level=0;controller_only=false;r.close_audio();r.fd=-1;r.wanted=0;request=saved;
+    puts("PASS: haptic and music sync, level change, pause, route change, speaker loss and audio-only fallback");
+}
+static int pad_rc=31,color_rc=0,colors=0,resets=0,pad_closes=0;
+static int get_pad(int user,int type,int index){
+    assert(user==foreground_user&&type==0&&index==0);return pad_rc;
+}
+static int open_pad(int user,int type,int index,void* param){
+    assert(user==foreground_user&&type==0&&index==0&&!param);return 32;
+}
+static int set_color(int h,PadLights::Color* c){
+    assert((h==31||h==32)&&!c->reserved&&(c->r||c->g||c->b));++colors;return color_rc;
+}
+static int reset_color(int h){assert(h==31||h==32);++resets;return 0;}
+static int close_pad(int h){assert(h==32);++pad_closes;return 0;}
+static void music_lights(){
+    using namespace vintendo::music::relay;
+    MusicLight effect{};
+    std::int16_t pcm[512]{};
+    auto step=[&](int amplitude,unsigned mode){
+        unsigned rgb=0;
+        for(unsigned i=0;i<512;i++)pcm[i]=std::int16_t(amplitude);
+        for(int i=0;i<8;i++)assert(effect.render(pcm,mode,rgb)==(i==7));
+        return rgb;
+    };
+    assert(step(0,1)==0);
+    const auto first=step(10000,1),hue=effect.hue;
+    assert(first&&hue);
+    for(int i=0;i<9;i++){step(i%2?11000:0,1);assert(effect.hue==hue);}
+    assert(step(24000,1)!=first&&effect.hue!=hue);
+    const auto flow=step(8000,2);
+    assert(step(8000,2)!=flow);
+    for(int i=0;i<20;i++)step(0,2);
+    assert(step(0,2)==0);
+
+    auto saved=request;
+    request.functions[PadGetHandle]=reinterpret_cast<std::uintptr_t>(get_pad);
+    request.functions[PadOpen]=reinterpret_cast<std::uintptr_t>(open_pad);
+    request.functions[PadClose]=reinterpret_cast<std::uintptr_t>(close_pad);
+    request.functions[PadSetLightBar]=reinterpret_cast<std::uintptr_t>(set_color);
+    request.functions[PadResetLightBar]=reinterpret_cast<std::uintptr_t>(reset_color);
+    auto& r=relay_worker;
+    auto& lights=pad_lights;
+    light_mode=1;controller_only=true;haptic_level=0;
+    request.functions[AudioOutOutput]=reinterpret_cast<std::uintptr_t>(solo_output);
+    r.fd=42;r.wanted=1;
+    assert(r.update_audio());
+    for(int n=0;n<8;n++){
+        std::fill_n(pcm,512,6000);assert(r.write_playback(pcm));
+    }
+    const auto t=now_ms();
+    lights.pump(t);lights.pump(t);
+    assert(colors==1&&lights.handle==31&&!lights.owned&&r.vibration<0);
+    r.wanted=0;assert(r.update_audio());lights.pump(t+1);
+    assert(resets==1&&!pad_closes&&lights.handle<0);
+    pad_rc=-1;lights.frame.store(((t+50)<<24)|flow);lights.pump(t+50);
+    assert(colors==2&&lights.owned);
+    light_mode=0;lights.pump(t+60);assert(pad_closes==1&&resets==2);
+    light_mode=2;color_rc=-1;lights.pump(t+70);
+    assert(light_unavailable&&pad_closes==2&&resets==2);
+    lights.pump(t+90);assert(colors==3);
+    color_rc=0;lights.frame.store(((t+3200)<<24)|first);lights.pump(t+3200);
+    assert(colors==4&&!light_unavailable);
+    lights.pump(t+3700);assert(resets==3&&pad_closes==3);
+    light_mode=0;controller_only=false;r.close_audio();r.fd=-1;request=saved;
+    puts("PASS: light beat spacing, changing colors, flow, silence, pause, ownership and error recovery");
 }
 static int mic_open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
     assert(user==foreground_user&&type==0&&index==0&&grain==256&&rate==48000&&format==1);
@@ -413,4 +628,4 @@ static void protocol_fifo_nonblocking(){
     alarm(0);
     assert(unlink(fifo)==0&&rmdir(dir)==0);
 }
-int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::teardown_result();framing();drift();priming();relay_test::worker_full_track_drain();jitter();protocol_fifo_nonblocking();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, 144000-frame worker playback and EOF drain, jitter, dropout-only underruns");}
+int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::controller_output();relay_test::haptic_filter();relay_test::music_vibration();relay_test::music_lights();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::teardown_result();framing();drift();priming();relay_test::worker_full_track_drain();jitter();protocol_fifo_nonblocking();puts("PASS: relay default MAIN safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, 144000-frame worker playback and EOF drain, jitter, dropout-only underruns");}

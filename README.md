@@ -4,7 +4,47 @@
 
 Play Pod is a music player for jailbroken PS5 consoles. It streams music from a shared folder on your PC or NAS, opens on top of whatever is on screen, and can be controlled from your phone.
 
-> **Beta.** Tested on one PS5 on firmware **13.60**. Other firmware versions are untested.
+> **Version 2.0.0.** Tested on one PS5 on firmware **13.60**. Other firmware versions are untested.
+
+## Play through controller
+
+1. Hold **L3 + R3**. From the play button, press **Down** to select **Volume · System**.
+2. Press **Cross** to switch to **Volume · Controller**. Use **Left / Right** to adjust the music volume. Start low.
+3. Play a track. The controller setting applies to all Play Pod music, including playback started from the phone. Close the card to keep listening. Press **Cross** on the volume row again to restore system output.
+
+The setting lasts until the player session ends. A new session starts on system output. Controller mode mixes stereo to mono for the foreground user's DualSense speaker. It leaves game audio and system settings alone.
+
+If the speaker is unavailable, the player requests a pause. Check the controller connection, remove any headphones, check speaker volume, then press **Play** to retry.
+
+On firmware 13.60 the console reported a mono speaker with an extra external flag (`0x84`). Controller mode accepts this and the plain speaker mask (`0x04`). It rejects routes that report TV, headphone or unknown outputs. Recordings and remote sessions may still include the audio, and the console may reroute already buffered sound. Test at low volume with a non-private clip and check the controller and TV, including when disconnecting the controller.
+
+## Music haptics
+
+Press **L1** on the main player to cycle **Off → Light → Medium → Strong → Off**. The footer shows the selected level. In a list, L1 still goes back one page. Haptics start off each time the overlay launches.
+
+The left and right grips follow the bass in the corresponding stereo channels, with more emphasis on new beats than sustained notes. The effect follows music volume and continues with the card hidden. It works with either audio output. Pausing closes the vibration port.
+
+If the footer shows **Unavailable**, the controller or game may be using the vibration port. Music keeps playing. Change the level or pause and resume to retry. If you see a level but feel nothing, check the PS5 controller vibration setting.
+
+## Music lights
+
+Press **Triangle** on the main player to cycle **Off → Beats → Flow → Off**. Beats pulses the DualSense light bar and changes its color on strong attacks. Flow sweeps through colors, speeding up and brightening with the music. Both work with haptics on or off, even with the card closed.
+
+Turning lights off, pausing or stopping requests the controller's default color. A game can also control the light bar. The player shows **Unavailable** if the console rejects the request and retries while music plays. Leave lights off if you are sensitive to flashing lights.
+
+## Native Control Center Music Card & Lyrics
+
+When Play Pod is playing or paused (local, SMB, USB, or AirPlay), tap the **PS button** to see Play Pod directly inside Sony's native **Control Center Music card** — complete with a custom neon PlayPod background graphic, live cover art thumbnail, track title, artist, live synced lyric line (`♪ ...`), and native Play/Pause/Skip/Volume/Shuffle/Repeat controls. Shuffle state and commands are synchronized with the player.
+
+Click the card to view the **frosted-glass PlayPod Thumbnail + 3-line Live Synced Lyrics panel**. The redundant lyrics toggle has been removed from the card. When Play Pod stops, it yields cleanly back to Sony's Control Center (and coexists cleanly with `ps5-spotify-card` and `ps5-discord-ng`).
+
+## AirPlay audio
+
+Select **AirPlay** on the top row of Play Pod (to the left of **Settings**) and press **Cross** to open the AirPlay panel, then press **Cross** to start the built-in AirPlay audio receiver. Select **PlayPod** from your phone's AirPlay audio output list (on the same network). When prompted for a code, enter the 4-digit PIN shown in the AirPlay panel.
+
+Play Pod displays the track title, artist, album, cover art thumbnail, and timeline progress sent over AirPlay, and automatically looks up time-synced lyrics (press **R1** to view them). Streamed audio plays through whichever output you choose in Play Pod (system TV audio or the DualSense controller speaker) and drives music haptics and lights. Press **Cross** in the AirPlay panel again, or play any library track, to stop AirPlay and stop advertising on the network.
+
+Built-in PS5 Bluetooth A2DP sink (receiving audio from a phone over Bluetooth) is not supported.
 
 ## Features
 
@@ -16,10 +56,12 @@ Play Pod is a music player for jailbroken PS5 consoles. It streams music from a 
 - Shuffle, repeat all, repeat one, and a music volume of its own.
 
 ### On the TV
-- **Hold L3 + R3** to open the player.
-- **Cover art** from the song file or its folder, and picture thumbnails for folders.
-- **Live spectrum visualizer.**
+- **Hold L3 + R3** to open the player (with a one-time animated PlayPod intro splash on first launch).
+- **Non-debug Now Playing toast:** a sleek top-right glass banner with the Neon PlayPod icon pops up automatically whenever a new track starts while Play Pod is closed.
+- **Cover art** from the song file or its folder, and picture thumbnails for folders (tap **R3** to zoom cover art big in the center).
+- **5 live audio visualizers:** tap **L3** to cycle Spectrum, Mirror Wave, Fire Bars, Neon Wave, and Aurora.
 - **Time-synced lyrics:** press R1 and the cover flips over to show them. They come from an `.lrc` file next to the song, or from [LRCLIB](https://lrclib.net).
+- **Artist info:** select **Info** on the top row for a biography and photo from [Wikipedia](https://en.wikipedia.org), when available.
 - **Set up from the couch:** enter your network share's details with the controller.
 - **Made for large libraries:** jump to any letter, or page through the list with L1 and R1.
 
@@ -37,11 +79,14 @@ Play Pod is a music player for jailbroken PS5 consoles. It streams music from a 
 | **L3 + R3** (hold) | Open or close Play Pod | Open or close Play Pod |
 | **Up / Down** | Move between rows | Move through the list |
 | **Left / Right** | Move along the buttons, or change a setting | Change letter or page |
-| **Cross** | Select | Open or play |
+| **Cross** | Select (on Volume: switch System / Controller speaker) | Open or play |
 | **Circle** | Close | Back one level |
 | **Square** | Back to the cover, if lyrics are showing | Back to the player |
-| **L1** | – | Previous page |
+| **Triangle** | Cycle controller lights (Off / Beats / Flow) | – |
+| **L1** | Cycle music haptics (Off / Light / Medium / Strong) | Previous page |
 | **R1** | Show or hide lyrics | Next page |
+| **L3** (tap) | Cycle audio visualizer style (Spectrum / Mirror Wave / Fire / Neon / Aurora) | – |
+| **R3** (tap) | Zoom cover art big in the center (tap R3 or Circle to close) | – |
 
 ## Install
 
@@ -82,7 +127,9 @@ Open Play Pod, press **Up** to the top row, then **Left** to **Phone**, and pres
 
 - **Lyrics:** when a song has no `.lrc` file, its title, artist, album and length are sent to LRCLIB to look them up.
 - **Phone remote:** it uses plain HTTP on port 9133 and answers only devices on your local network that have the key from the QR code. Do not forward this port to the internet.
-- Nothing else is sent anywhere.
+- **AirPlay:** opt-in only (off by default). Advertises on your local network via mDNS only while active and requires a 4-digit pairing PIN shown on screen.
+- **Artist info:** when you open **Info**, the artist's name is sent to Wikipedia to find a biography, and a photo may be downloaded from Wikimedia. While the Info panel stays open, this repeats when the artist changes.
+- Like any website, these services can see your IP address. Play Pod does not send your music files, share details or passwords to them.
 
 ## Known limits
 
@@ -97,14 +144,19 @@ On Linux or WSL, run the tests with `./test.sh`. They need only gcc and Python.
 To build for the PS5 you need [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk), LLVM 18 tools, and PS5 builds of libsmb2 6.1.0 and OpenSSL 3:
 
 ```
-PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk LIBSMB2_DIR=/path/to/libsmb2 OPENSSL_DIR=/path/to/openssl ./build.sh
+PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk LIBSMB2_DIR=/path/to/libsmb2 OPENSSL_DIR=/path/to/openssl PLAYPOD_AIRPLAY=1 ./build.sh
 ```
+
+With `PLAYPOD_AIRPLAY=1`, the OpenSSL folder's `lib/` must also hold PS5 builds of FFmpeg (`avcodec`, `swresample`, `avutil`), x264, XZ (`lzma`), bzip2, libiconv and zlib. UxPlay and libplist are downloaded at fixed versions.
+
+Omit `PLAYPOD_AIRPLAY=1` to build without the built-in AirPlay receiver (no FFmpeg/UxPlay/libplist required).
 
 | Folder | What it is |
 | --- | --- |
-| `player/` | The music service: library, decoding, lyrics and phone remote |
-| `overlay/` | The card, and the loader that runs it inside the PS5 system UI |
-| `launcher/` | `playpod.elf`, which installs and starts both |
+| `player/` | The music service: library, decoding, AirPlay, lyrics and phone remote |
+| `overlay/` | The card, Now Playing toast, first-open intro, and ShellUI loader |
+| `cc/` | Native Control Center Music card Hermes hook and JS bridge |
+| `launcher/` | `playpod.elf`, which installs and starts everything |
 | `src/` | Code shared by both |
 | `third_party/` | Audio decoders and libsmb2 headers |
 

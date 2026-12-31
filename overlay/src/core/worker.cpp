@@ -117,7 +117,7 @@ std::atomic<unsigned> pad_logged{0};
 std::uint64_t command_seq=0;                 // UI thread only
 // Holding the game while the panel is open (the system menu's way): the impose status set
 // and controller focus with the system. game_app is whose focus to give back.
-std::atomic<bool> holding{false},focus_held{false},impose_held{false};
+std::atomic<bool> holding{false},focus_held{false},impose_held{false},hold_no_game{false};
 std::atomic_flag game_busy=ATOMIC_FLAG_INIT;
 unsigned release_attempts=0; // protected by game_busy; no blocking on ShellUI callbacks
 std::uint64_t next_release_ms=0,next_hold_ms=0; // also protected by game_busy
@@ -731,12 +731,14 @@ void hold_game(){
     if(game_busy.test_and_set(std::memory_order_acquire))return;
     const auto now=now_ms();
     if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
+       hold_no_game.load(std::memory_order_acquire)||
        (holding.load(std::memory_order_acquire)&&(request.shell_app<=0||focus_held.load(std::memory_order_acquire)))||now<next_hold_ms){
         game_busy.clear(std::memory_order_release);return;
     }
-    next_hold_ms=now+200;
     const int app=fn<RunningBigAppCall>(RunningBigApp)();
+    next_hold_ms=now_ms()+500;
     if(app<=0){
+        hold_no_game.store(true,std::memory_order_release);
         note_async("HOLD skipped game=%x shell=%x",unsigned(app),unsigned(request.shell_app));
         game_busy.clear(std::memory_order_release);return;
     }
@@ -820,6 +822,7 @@ bool engine_set_capture(void*,bool on){
     else if(!on&&capture.load(std::memory_order_relaxed))
         for(auto& held:consumed_buttons)held.fetch_or(bit_l3|bit_r3|bit_circle,std::memory_order_acq_rel);
     capture.store(on,std::memory_order_release);
+    hold_no_game.store(false,std::memory_order_release);
     hook_diag::stage(hook_diag::set_capture,2); // focus / impose
     if(on)hold_game();else(void)release_game("closed");
     return true;}
@@ -1412,7 +1415,7 @@ void update_hook(Object* instance){
     if((tick%text_period_ticks)==0)refresh_text();
     hook_diag::stage(hook_diag::upd,12); // feeds returned / idle watchdog
     oui::Builder builder=ui_builder();
-    if(capture.load(std::memory_order_acquire)&&
+    if(capture.load(std::memory_order_acquire)&&!hold_no_game.load(std::memory_order_acquire)&&
        (!holding.load(std::memory_order_acquire)||(request.shell_app>0&&!focus_held.load(std::memory_order_acquire)))&&
        !teardown.load(std::memory_order_acquire))hold_game();
     if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
@@ -1522,15 +1525,22 @@ PadData pad_hook(int device){
     if(capture.load(std::memory_order_acquire)){
         const auto circle_bits=vintendo::input::managed_pad_circle_bits(data.down);
         if(circle_bits)consumed_buttons[d].fetch_or(circle_bits,std::memory_order_release);
-        std::uint32_t down=vintendo::input::normalize_managed_pad_down(data.down&~(bit_l3|bit_r3));
+        std::uint32_t down=vintendo::input::normalize_managed_pad_down(data.down);
         const bool defer=mask!=bit_options&&!gesture_gated;
         if(defer){
+            if((buttons&mask)==mask){
+                deferred_down[d].store(0,std::memory_order_release);
+                consumed_buttons[d].fetch_or(mask,std::memory_order_acq_rel);
+            }
             down&=~consumed_buttons[d].load();
             deferred_down[d].fetch_or(down&mask&buttons);
             // Deliver each released member once; no repeats while reserved.
             const auto released=deferred_down[d].fetch_and(buttons)&~buttons;
             down=(down&~mask)|released;
-        }else deferred_down[d].store(0);
+        }else{
+            deferred_down[d].store(0);
+            down&=~(bit_l3|bit_r3);
+        }
         // Held D-pad, Square, L1 and R1 repeat, as in the system's own menus and keyboard:
         // after 350 ms, every 60 ms. Per controller (the hook is called per device).
         {constexpr std::uint32_t repeat=0x1|0x2|0x4|0x8|0x10|0x400|0x800;
@@ -1939,11 +1949,13 @@ void* thread=fn<void*(*)(void*)>(ThreadAttach)(domain);if(!thread){note("REFUSED
                 if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
                     (void)release_game("background retry",true,true);
                 if(draws(request.mode))oui::app::pump_io();
+                if(request.mode==Mode::Service)pad_lights.pump(now_ms());
                 note_flush();
                 usleep(20000);
             }
         }
         const bool relay_stopped=request.mode!=Mode::Service||relay_worker.finish();
+        if(request.mode==Mode::Service)pad_lights.release();
         if(draws(request.mode)){
             teardown.store(true,std::memory_order_release);
             for(unsigned wait=0;wait<100&&widget_removed.load(std::memory_order_acquire)==0;wait++){

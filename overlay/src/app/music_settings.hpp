@@ -25,7 +25,8 @@ inline constexpr const char* functions[kFunctions]{"Shift","Symbols","Space","De
 struct Panel {
     oui::Rect bounds{};
     void* background=nullptr;void* ring=nullptr;void* divider=nullptr;void* layer=nullptr;
-    void* title=nullptr;void* help=nullptr;void* hint=nullptr;void* status=nullptr;
+    void* title=nullptr;void* help=nullptr;void* status=nullptr;
+    ButtonGuide guide{};
     void* row_bg[kRows]{};void* row_ring[kRows]{};void* row_label[kRows]{};void* row_value[kRows]{};
     void* field_bg=nullptr;void* field_text=nullptr;
     void* key_bg[4*kCols+kFunctions]{};void* key_label[4*kCols+kFunctions]{};void* key_highlight=nullptr;
@@ -85,15 +86,16 @@ inline bool build(oui::Builder& b,const oui::Rect& bounds,Panel& out,const Palet
         out.key_label[i]=label(r.x-bounds.x,r.y-bounds.y+(r.h-34)*0.5f,r.w,34,22,1,p.text,1);
         if(!out.key_label[i])return false;
     }
-    out.hint=label(34,bounds.h-38,W-68,24,14,0,p.faint,1);
-    if(!out.title||!out.status||!out.field_text||!out.hint)return false;
+    if(!out.guide.build(b,out.layer,bounds,p))return false;
+    if(!out.title||!out.status||!out.field_text)return false;
     for(unsigned i=0;i<kRows;i++)b.set_text(out.row_label[i],names[i]);
     return true;
 }
 
 inline void render(oui::Builder& b,Panel& s,const ShareSettings& saved,bool answered,const Palette& p={}){
     const bool list=s.open&&!s.keyboard,keys=s.open&&s.keyboard;
-    for(void* x:{s.background,s.ring,s.divider,s.layer,s.title,s.help,s.hint})b.set_visible(x,s.open);
+    for(void* x:{s.background,s.ring,s.divider,s.layer,s.title,s.help})b.set_visible(x,s.open);
+    if(!s.open)s.guide.show(b,{});
     for(unsigned i=0;i<kRows;i++){
         for(void* x:{s.row_bg[i],s.row_label[i],s.row_value[i]})b.set_visible(x,list);
         b.set_visible(s.row_ring[i],list&&i==s.row);
@@ -103,7 +105,7 @@ inline void render(oui::Builder& b,Panel& s,const ShareSettings& saved,bool answ
     if(list){
         b.set_text(s.title,"Settings");
         b.set_text(s.help,"Play music from a shared folder on your PC or NAS.");
-        b.set_text(s.hint,"↑ ↓ choose     × change     ○ close");
+        s.guide.show(b,{"↑ ↓ choose","× change","○ close"});
         for(unsigned i=0;i<kRows;i++){
             const bool field=i>=RowHost&&i<=RowPassword;
             char value[160]{};bool example=false;
@@ -132,7 +134,7 @@ inline void render(oui::Builder& b,Panel& s,const ShareSettings& saved,bool answ
             s.row==RowShare?"The name it's shared under":
             s.row==RowUser?"Your sign-in for that PC or NAS. Leave it as Guest if it doesn't need one.":
             "Your password for that PC or NAS. Leave it blank if it doesn't need one.");
-        b.set_text(s.hint,"× type     □ delete     Done saves     ○ cancel");
+        s.guide.show(b,{"× type","□ delete","Done saves","○ cancel"});
         // The end of long text stays in view.
         char shown[160];const unsigned from=s.length>64?s.length-64:0;
         std::snprintf(shown,sizeof shown,"%s%s|",from?"...":"",s.typing+from);

@@ -165,10 +165,45 @@ def main():
             assert open(key_path, "rb").read() == key, "reconnect changed or replaced the key"
             print(f"PASS: VMT1 playback progression continued across disconnect/reconnect; final_position_ms={final_pos}")
 
+            # Simulate the controller stopping mid-track. The service must wait
+            # for explicit Play, even if the same relay stays connected.
+            with socket.create_connection(("127.0.0.1", relay_port), timeout=2) as peer:
+                peer.sendall(b"@\x02" + key)
+                assert peer.recv(2, socket.MSG_WAITALL) == b"OK"
+                exchange(ipc_port, PLAY, 500)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    header = peer.recv(4, socket.MSG_WAITALL)
+                    kind, _, size = struct.unpack("<cBH", header)
+                    assert len(peer.recv(size, socket.MSG_WAITALL)) == size
+                    if kind == b"P":
+                        break
+                else:
+                    raise AssertionError("missing audio before controller loss")
+                peer.sendall(b"S\x08\x00\x00")
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    state, position = status(ipc_port, 501)
+                    if state == 4:
+                        break
+                    time.sleep(.02)
+                assert state == 4
+                time.sleep(.15)
+                assert status(ipc_port, 502) == (4, position)
+                exchange(ipc_port, PLAY, 503)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if status(ipc_port, 504)[0] == 3:
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError("explicit Play did not resume after speaker loss")
+                print("PASS: controller loss pauses playback until explicit Play")
+
             proc.send_signal(signal.SIGTERM)
             assert proc.wait(timeout=5) == 0, "daemon did not shut down cleanly"
             log = open(os.path.join(root, "musicd.log"), "r", encoding="utf-8").read()
-            assert log.count("authenticated ShellUI audio worker connected") == 2, "server did not record both authenticated sessions"
+            assert log.count("authenticated ShellUI audio worker connected") == 3, "expected initial, reconnect and controller-loss sessions"
             assert "Vintendo Music stopped cleanly" in log, "clean shutdown evidence missing"
             assert key.decode() not in log, "authentication key leaked into logs"
             # Service restart keeps the established credential; it must never

@@ -3,6 +3,7 @@
 #include "card_registry.hpp"
 #include "card_renderer.hpp"
 #include "music_settings.hpp"
+#include "playpod_intro.hpp"
 #include "vintendo_music_provider.hpp"
 #include <atomic>
 #include <cmath>
@@ -20,16 +21,21 @@ vintendo::providers::VintendoMusicProvider music_provider;
 vintendo::providers::CardRegistry card_registry;
 ui::CardWidgets widgets{};
 ui::settings::Panel settings_panel{};
+ui::IntroPlayer intro_player{};
 vintendo::providers::ProviderCardSnapshot model{};
 oui::Rect layout_bounds{};
 unsigned selected=ui::SlotPlay;   // focused control
 unsigned player_selected=ui::SlotPlay,transport_column=ui::SlotPlay; // restored when leaving a list
 bool shown=false;
+char last_toast_key[240]{};
+std::uint64_t toast_until_ms=0;
 std::atomic<bool> card_dirty{true};
 std::atomic<std::uint8_t> audio_spectrum[24]{};
 float visualizer_level[24]{};
+unsigned visualizer_mode=0;
+float visualizer_phase=0.0f;
 constexpr ui::Palette palette{};
-constexpr std::uint32_t kLeft=0x1u,kUp=0x2u,kRight=0x4u,kDown=0x8u,kSquare=0x10u,kCross=0x80u,kL1=0x400u,kR1=0x800u;
+constexpr std::uint32_t kLeft=0x1u,kUp=0x2u,kRight=0x4u,kDown=0x8u,kSquare=0x10u,kCross=0x80u,kL1=0x400u,kR1=0x800u,kL3=0x4000u,kR3=0x8000u;
 
 void register_music_card(){
     if(card_registry.find("vintendo-music"))return;
@@ -59,15 +65,44 @@ void sync_card(Builder& b){
     if(count&&selected>=count)selected=count-1;
     if(!widgets.browser_view)player_selected=selected;
     ui::focus_provider_control(b,model,widgets,selected,palette);
+    if(!widgets.browser_view){
+        if(widgets.art_zoom_open&&widgets.artwork)b.set_visible(widgets.artwork,false);
+        b.set_text(widgets.spectrum_caption,ui::visualizer_mode_caption(visualizer_mode));
+        const auto air_state=music_provider.client.status().airplay;
+        if(widgets.airplay_icon)(void)b.set_tint(widgets.airplay_icon,
+            vintendo::music::ipc::air_enabled(air_state)?palette.accent:palette.muted);
+        const bool speaker=vintendo::music::relay::controller_only.load();
+        const bool blocked=speaker&&vintendo::music::relay::speaker_blocked.load();
+        b.set_text(widgets.row_label[0],speaker?"Volume  ·  Controller":"Volume  ·  System");
+        b.set_text(widgets.format_label,speaker?"48 kHz  ·  Mono":"48 kHz  ·  Stereo");
+        static constexpr const char* levels[]={"Off","Light","Medium","Strong"};
+        const unsigned level=vintendo::music::relay::haptic_level.load();
+        const bool failed=level&&vintendo::music::relay::haptic_unavailable.load();
+        static constexpr const char* modes[]={"Off","Beats","Flow"};
+        const unsigned mode=vintendo::music::relay::light_mode.load();
+        const bool no_light=mode&&vintendo::music::relay::light_unavailable.load();
+        char haptics[48],lights[48];
+        std::snprintf(haptics,sizeof haptics,"L1 Haptics · %s",failed?"Unavailable":levels[level%4]);
+        std::snprintf(lights,sizeof lights,"△ Lights · %s",no_light?"Unavailable":modes[mode%3]);
+        if(blocked)widgets.guide.show(b,{"Controller speaker unavailable. Press Play to retry or × on Volume for system audio."});
+        else if(selected==ui::SlotVolume)widgets.guide.show(b,{"← → volume",
+            speaker?"× Play through system":"× Play through controller",haptics,lights});
+        else widgets.guide.show(b,{"× select","R1 lyrics","R3 cover","○ close",haptics,lights});
+    }
 }
 
 void sync_visualizer(Builder& b){
     if(widgets.browser_view||!widgets.visualizer_bars[0])return;
+    visualizer_phase+=0.0045f;
+    if(visualizer_phase>=1.0f)visualizer_phase-=1.0f;
+    const bool symmetric=(visualizer_mode==1||visualizer_mode==4);
+    const float decay=visualizer_mode==4?0.12f:0.20f;
     for(unsigned i=0;i<24;i++){
-        const float target=static_cast<float>(audio_spectrum[i].load(std::memory_order_relaxed));
-        const float rate=target>visualizer_level[i]?0.62f:0.20f;
+        const unsigned band=symmetric?(i<12?(11-i)*2:(i-12)*2):i;
+        const float target=static_cast<float>(audio_spectrum[band<24?band:23].load(std::memory_order_relaxed));
+        const float rate=target>visualizer_level[i]?0.62f:decay;
         visualizer_level[i]+=(target-visualizer_level[i])*rate;
-        ui::set_spectrum_bar(b,widgets,i,visualizer_level[i]/255.0f);
+        ui::set_spectrum_bar(b,widgets,i,visualizer_level[i]/255.0f,visualizer_mode,visualizer_phase);
     }
 }
 
@@ -79,6 +114,23 @@ bool run(const char* id,std::uint8_t choice,bool checked,double value=0){
 }
 void refresh(Builder& b){card_dirty.store(true,std::memory_order_release);sync_card(b);}
 
+void sync_art_zoom(Builder& b){
+    if(widgets.artwork)b.set_visible(widgets.artwork,false);
+    ui::show_art_zoom(b,widgets,true,model.artwork.uri,model.title,model.subtitle,palette);
+}
+void close_art_zoom(Builder& b){
+    ui::show_art_zoom(b,widgets,false,"","","",palette);
+    refresh(b);
+}
+void sync_airplay_panel(Builder& b){
+    const auto st=music_provider.client.status();
+    const bool streaming=st.source==vintendo::music::ipc::Source::Stream&&
+        st.playback==vintendo::music::ipc::Playback::Playing;
+    ui::show_airplay_panel(b,widgets,true,st.airplay,streaming,palette);
+}
+void open_airplay_panel(Builder& b){
+    sync_airplay_panel(b);
+}
 // Shows the QR code the music service published (see phone_remote.inc).
 void open_phone_panel(Builder& b){
     char address[64]{},picture[128]{};
@@ -88,7 +140,24 @@ void open_phone_panel(Builder& b){
         }
         std::fclose(file);
     }
-    ui::show_phone_panel(b,widgets,true,address,picture);
+    ui::show_phone_panel(b,widgets,true,address,picture,palette);
+}
+void sync_band_info_panel(Builder& b,bool retry=false){
+    const auto status=music_provider.client.status();
+    vintendo::music::ipc::BandInfo info{};
+    if(std::strcmp(status.artist,widgets.bio_artist)){
+        std::snprintf(widgets.bio_artist,sizeof widgets.bio_artist,"%s",status.artist);
+        widgets.bio_first=widgets.bio_last=0;
+    }
+    if(!music_provider.client.band_info(status.artist,info,retry,widgets.bio_first)){
+        info.state=vintendo::music::ipc::BandInfoState::Failed;
+        std::snprintf(info.artist,sizeof info.artist,"%.79s",status.artist);
+    }
+    ui::show_band_info_panel(b,widgets,true,info,palette,status.artwork_path,status.album,status.title);
+}
+void open_band_info_panel(Builder& b){
+    if(widgets.artwork)b.set_visible(widgets.artwork,false);
+    sync_band_info_panel(b,true);
 }
 
 void sync_settings(Builder& b){
@@ -101,6 +170,9 @@ void sync_settings(Builder& b){
 void open_settings(Builder& b){
     ui::settings::open(settings_panel);music_provider.client.share_watch(true);
     if(widgets.artwork)b.set_visible(widgets.artwork,false);
+    // The first GetShare reply can arrive after this immediate render. Keep
+    // the open panel dirty until the provider has delivered that reply.
+    card_dirty.store(true,std::memory_order_release);
     sync_settings(b);
 }
 void close_settings(Builder& b){
@@ -114,10 +186,17 @@ void press(Builder& b){
     const auto& c=model.controls[selected];
     if(!std::strcmp(c.id,"lyrics")){ui::flip_cover(widgets);refresh(b);return;}
     if(!std::strcmp(c.id,"phone")){open_phone_panel(b);return;}
+    if(!std::strcmp(c.id,"airplay-menu")){open_airplay_panel(b);return;}
+    if(!std::strcmp(c.id,"band-info")){open_band_info_panel(b);return;}
     if(!std::strcmp(c.id,"settings")||(!std::strcmp(c.id,"browse-smb")&&music_provider.client.share_off())){open_settings(b);return;}
     if(!std::strcmp(c.id,"repeat")){(void)run("repeat",static_cast<std::uint8_t>((c.selected+1)%3),false);refresh(b);return;}
     if(!std::strcmp(c.id,"shuffle")){(void)run("shuffle",0,!c.checked);refresh(b);return;}
-    if(!std::strcmp(c.id,"volume"))return;
+    if(!std::strcmp(c.id,"volume")){
+        auto& speaker=vintendo::music::relay::controller_only;
+        vintendo::music::relay::speaker_blocked.store(false);
+        speaker.store(!speaker.load());
+        refresh(b);return;
+    }
     if(!std::strcmp(c.id,"library-view")){(void)run("library-view",c.selected,true);refresh(b);return;}
     if(!std::strcmp(c.id,"playback")){(void)run("playback",c.selected,!c.checked);refresh(b);return;}
     (void)run(c.id,c.selected,c.kind==ControlKind::Toggle?!c.checked:c.checked);
@@ -133,10 +212,14 @@ void player_horizontal(int direction,Builder& b){
             selected=transport_column=static_cast<unsigned>(next);
         refresh(b);return;
     }
-    if(selected==ui::SlotLyrics||selected==ui::SlotPhone||selected==ui::SlotSettings){
-        // Left to right: Settings, Phone, Lyrics.
-        selected=direction<0?(selected==ui::SlotLyrics?ui::SlotPhone:ui::SlotSettings):
-            (selected==ui::SlotSettings?ui::SlotPhone:ui::SlotLyrics);
+    if(selected==ui::SlotBandInfo||selected==ui::SlotAirPlay||selected==ui::SlotSettings||selected==ui::SlotPhone||selected==ui::SlotLyrics){
+        // Left to right: Band Info, AirPlay, Settings, Phone, Lyrics.
+        static constexpr unsigned header[5]{ui::SlotBandInfo,ui::SlotAirPlay,ui::SlotSettings,ui::SlotPhone,ui::SlotLyrics};
+        unsigned pos=4;
+        for(unsigned i=0;i<5;i++)if(header[i]==selected){pos=i;break;}
+        if(direction<0&&pos>0)--pos;
+        else if(direction>0&&pos<4)++pos;
+        selected=header[pos];
         refresh(b);return;
     }
     const auto& c=model.controls[selected];
@@ -233,7 +316,10 @@ void on_audio_pcm(const std::int16_t* pcm,unsigned frames){
 void reset(){
     card_registry.stop_all();
     while(card_registry.size())(void)card_registry.remove(card_registry.at(0)->id);
+    vintendo::music::relay::intro_audio_active.store(false,std::memory_order_release);
+    intro_player.release_io();intro_player=ui::IntroPlayer{};
     model={};widgets={};settings_panel={};selected=player_selected=transport_column=ui::SlotPlay;shown=false;
+    last_toast_key[0]=0;toast_until_ms=0;
     for(auto& band:audio_spectrum)band.store(0,std::memory_order_relaxed);
     for(auto& level:visualizer_level)level=0.0f;
     card_dirty.store(true,std::memory_order_release);
@@ -252,20 +338,93 @@ bool build(Builder& b){
     return true;
 }
 
+void finish_intro(Builder& b,bool mark_done){
+    intro_player.stop(b,mark_done);
+    ui::restore_card_chrome(b,widgets);
+    card_dirty.store(true,std::memory_order_release);
+    sync_card(b);
+}
+
+void check_now_playing_toast(std::uint64_t now,Builder& b){
+    const auto st=music_provider.client.status();
+    char key[240]{};
+    if(st.playback==vintendo::music::ipc::Playback::Playing&&(st.title[0]||st.track_id[0])){
+        std::snprintf(key,sizeof key,"%u|%s|%s|%s",static_cast<unsigned>(st.source),st.track_id,st.title,st.artist);
+    }
+    if(shown){
+        if(key[0])std::snprintf(last_toast_key,sizeof last_toast_key,"%s",key);
+        if(widgets.toast_open)ui::show_now_playing_toast(b,widgets,false);
+        return;
+    }
+    if(key[0]&&std::strcmp(key,last_toast_key)!=0){
+        std::snprintf(last_toast_key,sizeof last_toast_key,"%s",key);
+        const bool is_air=st.source==vintendo::music::ipc::Source::Stream;
+        const char* badge=is_air?"NOW PLAYING  ·  AIRPLAY":"NOW PLAYING  ·  PLAYPOD";
+        const char* title=st.title[0]?st.title:(is_air?"AirPlay Audio":"PlayPod");
+        const char* artist=st.artist[0]?st.artist:(is_air?"AirPlay":"PlayPod");
+        ui::hide_card_content(b,widgets,false);
+        ui::show_now_playing_toast(b,widgets,true,badge,title,artist);
+        toast_until_ms=now+4500;
+        b.set_capture(false);
+        b.set_visible(nullptr,true);
+        return;
+    }
+    if(widgets.toast_open&&now>=toast_until_ms){
+        ui::show_now_playing_toast(b,widgets,false);
+        b.set_visible(nullptr,false);
+    }
+}
+
 void on_gesture(Gesture g,Builder& b){
     shown=g==Gesture::ForcedClose?false:!shown;
-    if(widgets.phone_open)ui::show_phone_panel(b,widgets,false);
+    if(widgets.toast_open)ui::show_now_playing_toast(b,widgets,false);
+    if(widgets.phone_open)ui::show_phone_panel(b,widgets,false,"","",palette);
+    if(widgets.airplay_open)ui::show_airplay_panel(b,widgets,false,0,false,palette);
+    if(widgets.art_zoom_open)ui::show_art_zoom(b,widgets,false,"","","",palette);
+    if(widgets.band_info_open){vintendo::music::ipc::BandInfo empty{};ui::show_band_info_panel(b,widgets,false,empty,palette);}
     if(settings_panel.open)close_settings(b);
-    b.set_capture(shown);b.set_visible(nullptr,shown);
-    if(shown){card_dirty.store(true,std::memory_order_release);sync_card(b);}
+    if(!shown){
+        if(intro_player.active)intro_player.stop(b,true);
+        b.set_capture(false);b.set_visible(nullptr,false);
+        return;
+    }
+    b.set_capture(true);b.set_visible(nullptr,true);
+    if(intro_player.should_play()){
+        ui::hide_card_content(b,widgets,true);
+        if(intro_player.start(b,layout_bounds,overlay::now_ms())){
+            widgets.guide.show(b,{"× or ○ skip intro"});
+            return;
+        }
+    }
+    ui::restore_card_chrome(b,widgets);
+    card_dirty.store(true,std::memory_order_release);sync_card(b);
 }
 void on_text(const char*,Builder&){}
 void on_chat(const char*,Builder&){}
 void on_tick(std::uint64_t,Builder& b){
+    const auto now=overlay::now_ms();
+    check_now_playing_toast(now,b);
     if(!shown)return;
-    if(settings_panel.open){if(card_dirty.exchange(false,std::memory_order_acq_rel)&&!settings_panel.keyboard)sync_settings(b);return;}
+    if(intro_player.active){
+        if(!intro_player.step(b,now))finish_intro(b,true);
+        return;
+    }
+    if(widgets.band_info_open){
+        if(card_dirty.exchange(false,std::memory_order_acq_rel))sync_band_info_panel(b);
+        return;
+    }
+    if(settings_panel.open){
+        if(!settings_panel.keyboard&&(card_dirty.exchange(false,std::memory_order_acq_rel)||!settings_panel.loaded))
+            sync_settings(b);
+        return;
+    }
     if(ui::step_cover_flip(b,widgets,model.artwork.uri[0]!=0))return;
-    if(card_dirty.exchange(false,std::memory_order_acq_rel))sync_card(b);
+    if(card_dirty.exchange(false,std::memory_order_acq_rel)){
+        sync_card(b);
+        if(widgets.airplay_open)sync_airplay_panel(b);
+        if(widgets.art_zoom_open)sync_art_zoom(b);
+    }
+    ui::step_lyric_effect(b,widgets,now,palette);
     sync_visualizer(b);
 }
 
@@ -287,14 +446,48 @@ void shutdown(){shown=false;}
 // Lists:  ↑/↓ rows (paging past the ends), ←/→ letter or page, L1/R1 page, × open, ○ back.
 // □ always returns to the player (from a list, or from the lyrics side).
 void on_pad(std::uint32_t down,float,float,Builder& b){
+    if(intro_player.active){
+        if(!(down&kPadRepeat)&&(down&(kCross|kPadBack)))finish_intro(b,true);
+        return;
+    }
     if(settings_panel.open){
         const auto action=ui::settings::pad(settings_panel,down,(down&kPadRepeat)!=0,(down&kPadBack)!=0);
         if(action==ui::settings::Action::Close){close_settings(b);return;}
         if(action==ui::settings::Action::Save)music_provider.client.share_save(ui::settings::draft(settings_panel));
         sync_settings(b);return;
     }
+    if(widgets.band_info_open){
+        if(down&(kUp|kDown|kL1|kR1)){
+            const unsigned step=(down&(kL1|kR1))?13:1;
+            const auto old=widgets.bio_first;
+            if(down&(kUp|kL1))widgets.bio_first=old>step?old-step:0;
+            else widgets.bio_first=old+step<widgets.bio_last?old+step:widgets.bio_last;
+            if(old!=widgets.bio_first)sync_band_info_panel(b);
+            return;
+        }
+        if(!(down&kPadRepeat)&&(down&(kPadBack|kCross))){
+            vintendo::music::ipc::BandInfo empty{};ui::show_band_info_panel(b,widgets,false,empty,palette);refresh(b);
+        }
+        return;
+    }
+    if(widgets.art_zoom_open){
+        if(!(down&kPadRepeat)&&(down&(kR3|kPadBack)))close_art_zoom(b);
+        return;
+    }
+    if(widgets.airplay_open){
+        const auto state=music_provider.client.status().airplay;
+        if(!(down&kPadRepeat)){
+            if(state&&(down&(kCross|kSquare))){
+                (void)run("airplay",0,!vintendo::music::ipc::air_enabled(state));
+            }else if(down&kPadBack){
+                ui::show_airplay_panel(b,widgets,false,0,false,palette);
+                refresh(b);
+            }
+        }
+        return;
+    }
     if(widgets.phone_open){
-        if(!(down&kPadRepeat)&&(down&(kPadBack|kCross|kSquare)))ui::show_phone_panel(b,widgets,false);
+        if(!(down&kPadRepeat)&&(down&(kPadBack|kCross|kSquare)))ui::show_phone_panel(b,widgets,false,"","",palette);
         return;
     }
     if(down&kPadBack){
@@ -303,9 +496,48 @@ void on_pad(std::uint32_t down,float,float,Builder& b){
         shown=false;b.set_capture(false);b.set_visible(nullptr,false);return;
     }
     if(widgets.flipping)return;
+    if(!widgets.browser_view&&(down&0x20u)){ // Triangle
+        if(!(down&kPadRepeat)){
+            auto& mode=vintendo::music::relay::light_mode;
+            vintendo::music::relay::light_unavailable.store(false);
+            mode.store((mode.load()+1)%3);
+            refresh(b);
+        }
+        return;
+    }
+    if(!widgets.browser_view&&(down&kL1)){
+        if(!(down&kPadRepeat)){
+            auto& level=vintendo::music::relay::haptic_level;
+            vintendo::music::relay::haptic_unavailable.store(false);
+            level.store((level.load()+1)%4);
+            refresh(b);
+        }
+        return;
+    }
     if(down&kSquare){
         if(widgets.browser_view){(void)run("now-playing",0,false);refresh(b);}
         else if(widgets.lyrics_side)ui::flip_cover(widgets);
+        return;
+    }
+    if(!widgets.browser_view&&(down&kR3)){
+        if(!(down&kPadRepeat))sync_art_zoom(b);
+        return;
+    }
+    if(!widgets.browser_view&&(down&kL3)){
+        if(!(down&kPadRepeat)){
+            if(widgets.lyrics_side){
+                static constexpr const char* captions[]{"LYRICS   /   L3  Glide","LYRICS   /   L3  Fade","LYRICS   /   L3  Pulse","LYRICS   /   L3  Off"};
+                widgets.lyric_effect=(widgets.lyric_effect+1)%4;
+                b.set_text(widgets.lyric_title,captions[widgets.lyric_effect]);
+                widgets.lyric_pending=widgets.lyric_state_cache==1;
+                widgets.lyric_start=0;
+                ui::step_lyric_effect(b,widgets,overlay::now_ms(),palette);
+                return;
+            }
+            visualizer_mode=(visualizer_mode+1)%ui::kVisualizerModes;
+            b.set_text(widgets.spectrum_caption,ui::visualizer_mode_caption(visualizer_mode));
+            sync_visualizer(b);
+        }
         return;
     }
     if(!widgets.browser_view&&(down&kR1)){
@@ -315,7 +547,7 @@ void on_pad(std::uint32_t down,float,float,Builder& b){
     // Holding a direction may move or change volume, never toggle over and over.
     if((down&kPadRepeat)&&!widgets.browser_view&&(down&(kLeft|kRight))&&selected>=ui::SlotRepeatRow)return;
     if(widgets.browser_view){browser_pad(down,b);return;}
-    if(down&kCross){press(b);return;}
+    if(down&kCross){if(!(down&kPadRepeat))press(b);return;}
     if(down&kLeft){player_horizontal(-1,b);return;}
     if(down&kRight){player_horizontal(1,b);return;}
     if(down&kUp){player_vertical(-1);refresh(b);return;}

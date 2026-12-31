@@ -52,7 +52,16 @@ inline void parse(const char* bytes,std::size_t size,std::vector<Cue>& cues) {
         while(p<line_end&&(*p==' '||*p=='\t'))++p;
         if(!times.empty()){
             const char* text_end=line_end;while(text_end>p&&(text_end[-1]=='\r'||text_end[-1]=='\n'))--text_end;
-            std::string text(p,text_end);
+            std::string text;
+            while(p<text_end){
+                if(*p=='<'){
+                    const char* t=p+1;std::uint64_t ms=0;
+                    if(timestamp(t,text_end,ms)&&t<text_end&&*t=='>'){
+                        p=t+1;continue;
+                    }
+                }
+                text.push_back(*p++);
+            }
             for(const auto at:times)cues.push_back({at,text});
         }
         cur=line_end<end?line_end+1:end;

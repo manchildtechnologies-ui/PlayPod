@@ -8,6 +8,9 @@
 #include "music_lyrics.hpp"
 #include "qr_code.hpp"
 #include "phone_page.h"
+#ifdef PLAYPOD_AIRPLAY
+#include "airplay/receiver.h"
+#endif
 #ifndef VINTENDO_MUSIC_OFFLINE
 #include "isrg_roots_reused.h"
 #include "gts_root_r4_reused.h"
@@ -108,6 +111,9 @@ ShareConfig share_config(){
 unsigned g_current_track=0;
 unsigned g_queue_position=0;
 std::uint32_t g_track_generation=0;
+#ifdef PLAYPOD_AIRPLAY
+std::uint32_t g_air_generation=0;
+#endif
 std::uint32_t g_random=0x9e3779b9u;
 std::atomic<bool> g_stop{false};
 bool g_play_requested = false;
@@ -139,6 +145,10 @@ LyricsQuery g_lyrics_query{};
 std::vector<vintendo::music::lyrics::Cue> g_remote_lyrics;
 std::uint32_t g_remote_lyrics_generation=0,g_remote_lyrics_revision=0;
 std::uint64_t g_last_lyrics_lookup_ms=0;
+ipc::BandInfo g_band_info{};
+std::vector<std::string> g_band_lines;
+char g_band_request_artist[80]{};
+bool g_band_pending=false;
 // SMB folders on the page last browsed whose thumbnail is not cached yet. The
 // lyrics thread fills them in between lookups (g_mutex guards both).
 std::vector<std::string> g_folder_art_queue;
@@ -380,7 +390,8 @@ void refresh_library() {
     pthread_mutex_lock(&g_mutex);g_library.swap(fresh);g_playlists.swap(playlists);g_current_track=0;
     if(preserve[0])for(std::size_t i=0;i<g_library.size();++i)if(!std::strcmp(g_library[i].path,preserve)){g_current_track=static_cast<unsigned>(i);break;}
     g_status.library_count=static_cast<std::uint32_t>(g_library.size());
-    if(g_library.empty())g_status.source=share_config().enabled?ipc::Source::Smb:ipc::Source::None;
+    if(g_status.source==ipc::Source::Stream){ /* refresh must not change a live source */ }
+    else if(g_library.empty())g_status.source=share_config().enabled?ipc::Source::Smb:ipc::Source::None;
     else if(std::strncmp(g_library[g_current_track].path,"smb://",6))g_status.source=std::strstr(g_library[g_current_track].path,"/mnt/usb")?ipc::Source::Usb:ipc::Source::Internal;
     g_queue.clear();for(unsigned i=0;i<g_library.size();i++)g_queue.push_back(i);g_queue_position=0;
     for(unsigned i=0;i<g_queue.size();i++)if(g_queue[i]==g_current_track){g_queue_position=i;break;}
@@ -404,7 +415,7 @@ void* library_main(void*){
         refresh_library();
         if(g_auto_play){
             pthread_mutex_lock(&g_mutex);
-            if(!g_library.empty()&&!g_play_requested){g_play_requested=true;pthread_cond_broadcast(&g_changed);}
+            if(!g_library.empty()&&!g_play_requested&&!ipc::air_enabled(g_status.airplay)){g_play_requested=true;pthread_cond_broadcast(&g_changed);}
             pthread_mutex_unlock(&g_mutex);
         }
     }
@@ -574,7 +585,7 @@ void log_line(const char* message) {
 bool decode_chunked(const std::string& in,std::string& out) {
     std::size_t at=0;out.clear();
     for(;;){const auto end=in.find("\r\n",at);if(end==std::string::npos)return false;
-        char* tail=nullptr;const unsigned long n=std::strtoul(in.substr(at,end-at).c_str(),&tail,16);
+        const auto chunk=in.substr(at,end-at);char* tail=nullptr;const unsigned long n=std::strtoul(chunk.c_str(),&tail,16);
         if(!tail||*tail)return false;at=end+2;if(!n)return true;
         if(n>in.size()-at||at+n+2>in.size())return false;out.append(in.data()+at,n);at+=n;
         if(in.compare(at,2,"\r\n"))return false;at+=2;
@@ -587,7 +598,7 @@ bool decode_chunked(const std::string& in,std::string& out) {
     return false;
 }
 #else
-bool weather_https_get(const char* host,const char* path,char* body,std::size_t cap,char* error,std::size_t error_cap) {
+bool weather_https_get(const char* host,const char* path,char* body,std::size_t cap,char* error,std::size_t error_cap,std::size_t* length=nullptr) {
     auto get=[&](const char* target,const char* server,std::string& result)->bool{
         addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;addrinfo* list=nullptr;
         if(::getaddrinfo(server,"443",&hints,&list)){std::snprintf(error,error_cap,"DNS lookup failed");return false;}
@@ -604,7 +615,7 @@ bool weather_https_get(const char* host,const char* path,char* body,std::size_t 
             if(cert){(void)X509_STORE_add_cert(store,cert);X509_free(cert);}if(bio)BIO_free(bio);}
         SSL* ssl=SSL_new(ctx);bool ok=false;
         if(ssl){SSL_set_fd(ssl,fd);(void)SSL_set_tlsext_host_name(ssl,server);(void)SSL_set1_host(ssl,server);
-            if(SSL_connect(ssl)==1){char req[2048];int n=std::snprintf(req,sizeof req,"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Vintendo-Native-UI/0.2\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",target,server);
+            if(SSL_connect(ssl)==1){char req[2048];int n=std::snprintf(req,sizeof req,"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: PlayPod/1.0 (https://github.com/manchildtechnologies-ui/PlayPod)\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",target,server);
                 ok=n>0&&static_cast<std::size_t>(n)<sizeof req&&SSL_write(ssl,req,n)==n;
                 // Headers plus body may use the caller's whole buffer (lyrics
                 // searches return several full lyric sets).
@@ -622,6 +633,7 @@ bool weather_https_get(const char* host,const char* path,char* body,std::size_t 
     std::string response;
     if(!get(path,host,response))return false;
     if(response.size()+1>cap){std::snprintf(error,error_cap,"Weather response too large");return false;}
+    if(length)*length=response.size();
     std::memcpy(body,response.data(),response.size());body[response.size()]=0;return true;
 }
 #endif
@@ -641,7 +653,7 @@ void append_utf8(std::string& out,unsigned cp){
     else if(cp<=0xffff){out.push_back(static_cast<char>(0xe0|(cp>>12)));out.push_back(static_cast<char>(0x80|((cp>>6)&0x3f)));out.push_back(static_cast<char>(0x80|(cp&0x3f)));}
     else if(cp<=0x10ffff){out.push_back(static_cast<char>(0xf0|(cp>>18)));out.push_back(static_cast<char>(0x80|((cp>>12)&0x3f)));out.push_back(static_cast<char>(0x80|((cp>>6)&0x3f)));out.push_back(static_cast<char>(0x80|(cp&0x3f)));}
 }
-[[maybe_unused]] bool json_string_field(const char* json,const char* key,std::string& out){
+[[maybe_unused]] bool json_string_field(const char* json,const char* key,std::string& out,std::size_t limit=vintendo::music::lyrics::max_file_bytes){
     char pattern[64];const int n=std::snprintf(pattern,sizeof pattern,"\"%s\"",key);
     if(n<=0||static_cast<std::size_t>(n)>=sizeof pattern)return false;
     const char* p=std::strstr(json,pattern);if(!p)return false;p+=n;while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')++p;
@@ -668,9 +680,103 @@ void append_utf8(std::string& out,unsigned cp){
             }
             default:return false;
         }
-        if(out.size()>vintendo::music::lyrics::max_file_bytes)return false;
+        if(out.size()>limit)return false;
     }
     return *p=='\"';
+}
+bool fetch_band_info(const char* artist,ipc::BandInfo& out,std::vector<std::string>& lines){
+    lines.clear();
+    out={};std::snprintf(out.artist,sizeof out.artist,"%.79s",artist?artist:"");
+#ifdef VINTENDO_MUSIC_OFFLINE
+    out.state=ipc::BandInfoState::Failed;return false;
+#else
+    if(!artist||!artist[0]){out.state=ipc::BandInfoState::NotFound;return false;}
+    std::string titles=artist;
+    for(const char* suffix:{" (band)"," (musician)"," (singer)"," (rapper)"," (group)"," (duo)"})
+        titles+="|"+std::string(artist)+suffix;
+    const auto path="/w/api.php?action=query&format=json&formatversion=2&redirects=1&prop=extracts%7Cpageimages&piprop=thumbnail&pithumbsize=500&pilimit=7&pilicense=free&exintro=1&explaintext=1&exlimit=7&titles="+query_encode(titles.c_str());
+    std::vector<char> body(128*1024);char error[96]{};
+    if(!weather_https_get("en.wikipedia.org",path.c_str(),body.data(),body.size(),error,sizeof error)){
+        out.state=ipc::BandInfoState::Failed;return false;
+    }
+    const std::string json(body.data());
+    const std::string marker=R"("pageid":)";
+    std::string photo,biography,page_id;
+    int best=0;
+    for(auto at=json.find(marker);at!=std::string::npos;){
+        const auto next=json.find(marker,at+marker.size());
+        const auto page=json.substr(at,next-at);at=next;
+        std::string title,intro;
+        if(!json_string_field(page.c_str(),"title",title)||!json_string_field(page.c_str(),"extract",intro)||intro.empty())continue;
+        auto lead=intro.substr(0,260);
+        for(char& c:lead)if(c>='A'&&c<='Z')c+=32;
+        if(lead.find("may refer to")!=std::string::npos)continue;
+        bool music=false;
+        for(const char* word:{" band"," group"," duo"," singer"," rapper"," musician"," songwriter"," artist"," dj "," producer"," composer"," vocalist"," guitarist"," ensemble"," orchestra"," musical"})
+            if(lead.find(word)!=std::string::npos)music=true;
+        if(!music)continue;
+        const int score=!strcasecmp(title.c_str(),artist)?3:title.find(" (band)")!=std::string::npos?2:1;
+        if(score<=best)continue;
+        best=score;
+        photo.clear();
+        if(!json_string_field(page.c_str(),"source",photo))photo.clear();
+        for(char& c:intro)if(c=='\n'||c=='\r'||c=='\t')c=' ';
+        vintendo::music::art::copy_text(out.artist,sizeof out.artist,title.c_str());
+        biography=intro;
+        char* end=nullptr;
+        const auto id=std::strtoul(page.c_str()+marker.size(),&end,10);
+        page_id=std::to_string(id);
+        std::snprintf(out.article_url,sizeof out.article_url,"en.wikipedia.org/?curid=%lu",id);
+    }
+    if(!best){out.state=ipc::BandInfoState::NotFound;return false;}
+    // Fetch the chosen article only. Keep the introduction if the second request fails.
+    const auto full="/w/api.php?action=query&format=json&formatversion=2&prop=extracts&explaintext=1&exsectionformat=wiki&pageids="+page_id;
+    body.resize(2*1024*1024);
+    std::string article;
+    if(weather_https_get("en.wikipedia.org",full.c_str(),body.data(),body.size(),error,sizeof error)&&
+       json_string_field(body.data(),"extract",article,body.size())&&!article.empty()){
+        for(auto heading:{"References","External links","Further reading","Notes","See also","Bibliography","Sources"}){
+            const auto pos=article.find(std::string("\n== ")+heading+" ==");
+            if(pos!=std::string::npos)article.resize(pos);
+        }
+        biography.swap(article);
+    }
+    // Wrap once on the background thread. Only the visible rows cross the socket.
+    for(std::size_t at=0;at<biography.size();){
+        at=biography.find_first_not_of(" \r\n\t",at);
+        if(at==std::string::npos)break;
+        auto end=at,space=std::string::npos;
+        unsigned units=0;
+        while(end<biography.size()&&biography[end]!='\n'&&biography[end]!='\r'){
+            const auto c=static_cast<unsigned char>(biography[end]);
+            const unsigned cost=c>=224?2:1;
+            if(units+cost>49||end-at>=122)break;
+            if(c==' ')space=end;
+            units+=cost;
+            do{++end;}while(end<biography.size()&&(static_cast<unsigned char>(biography[end])&192)==128);
+        }
+        if(end<biography.size()&&biography[end]!='\n'&&biography[end]!='\r'&&biography[end]!=' '&&space!=std::string::npos)end=space;
+        auto row=biography.substr(at,end-at);
+        if(row.compare(0,2,"==")==0){
+            auto first=row.find_first_not_of("= ");
+            if(first!=std::string::npos)row=row.substr(first,row.find_last_not_of("= ")-first+1);
+        }
+        lines.push_back(row);
+        at=end;
+    }
+    constexpr char origin[]="https://upload.wikimedia.org";
+    if(photo.rfind("https://upload.wikimedia.org/wikipedia/",0)==0&&photo.size()<1200&&
+       photo.find_first_of(" \r\n\t")==std::string::npos){
+        std::vector<char> bytes(1024*1024);
+        std::size_t length=0;
+        if(weather_https_get("upload.wikimedia.org",photo.c_str()+sizeof origin-1,bytes.data(),bytes.size(),error,sizeof error,&length)){
+            char dir[320];
+            std::snprintf(dir,sizeof dir,"%s/art",g_runtime_root);
+            vintendo::music::art::store_picture(dir,reinterpret_cast<const std::uint8_t*>(bytes.data()),length,out.portrait,sizeof out.portrait);
+        }
+    }
+    out.state=ipc::BandInfoState::Ready;return true;
+#endif
 }
 // Title as a lyrics service knows it: no leading track number ("01 ", "1-02. ")
 // and no bracketed suffixes such as "(Remastered 2011)" or "[Official Audio]".
@@ -1034,8 +1140,22 @@ void drain_folder_art(){
 void* lyrics_main(void*){
     for(;;){
         pthread_mutex_lock(&g_mutex);
-        while(!g_stop&&!g_lyrics_pending&&g_folder_art_queue.empty())pthread_cond_wait(&g_changed,&g_mutex);
+        while(!g_stop&&!g_lyrics_pending&&!g_band_pending&&g_folder_art_queue.empty())pthread_cond_wait(&g_changed,&g_mutex);
         if(g_stop){pthread_mutex_unlock(&g_mutex);break;}
+        if(g_band_pending){
+            char artist[sizeof g_band_request_artist]{};
+            std::snprintf(artist,sizeof artist,"%s",g_band_request_artist);g_band_pending=false;
+            pthread_mutex_unlock(&g_mutex);
+            std::vector<std::string> lines;
+            ipc::BandInfo found{};(void)fetch_band_info(artist,found,lines);
+            pthread_mutex_lock(&g_mutex);
+            if(!g_stop&&!std::strcmp(g_band_request_artist,artist)){
+                g_band_lines.swap(lines);
+                found.revision=g_band_info.revision+1;g_band_info=found;
+            }
+            pthread_mutex_unlock(&g_mutex);
+            continue;
+        }
         if(!g_lyrics_pending){pthread_mutex_unlock(&g_mutex);drain_folder_art();continue;}
         const LyricsQuery query=g_lyrics_query;g_lyrics_pending=false;
         pthread_mutex_unlock(&g_mutex);
@@ -1063,6 +1183,9 @@ void* lyrics_main(void*){
     return nullptr;
 }
 
+#ifdef PLAYPOD_AIRPLAY
+#include "airplay/player.inc"
+#endif
 void* player_main(void*) {
     for (;;) {
         char track_path[512]{};LibraryTrack track{};unsigned track_index=0;std::uint32_t track_generation=0;
@@ -1071,6 +1194,14 @@ void* player_main(void*) {
         if (g_stop) { pthread_mutex_unlock(&g_mutex); break; }
         g_play_requested = false; g_paused = false;g_seek_requested=false;
         track_generation=g_track_generation;track_index=g_current_track;
+#ifdef PLAYPOD_AIRPLAY
+        if(g_air_generation==track_generation&&ipc::air_enabled(g_status.airplay)){
+            pthread_mutex_unlock(&g_mutex);
+            play_airplay(track_generation);
+            continue;
+        }
+        g_status.airplay=ipc::air_off;
+#endif
         if(track_index<g_library.size())track=g_library[track_index];
         std::snprintf(track_path,sizeof track_path,"%s",track.path[0]?track.path:g_track);
         pthread_mutex_unlock(&g_mutex);
@@ -1241,10 +1372,32 @@ void* player_main(void*) {
         if (failed) set_error("PCM relay disconnected or write failed");
         else if (!g_stop) {
             pthread_mutex_lock(&g_mutex);const bool switched=g_track_generation!=track_generation;
-            const auto repeat=g_status.repeat;const bool has_tracks=!g_queue.empty();
-            if(ended&&!switched&&has_tracks&&(repeat==ipc::Repeat::One||repeat==ipc::Repeat::All)){
-                if(repeat==ipc::Repeat::All){g_queue_position=(g_queue_position+1)%static_cast<unsigned>(g_queue.size());g_current_track=g_queue[g_queue_position];}
-                track_generation=++g_track_generation;g_play_requested=true;pthread_cond_broadcast(&g_changed);
+            const auto repeat=g_status.repeat;const bool shuffle=g_status.shuffle!=0;
+            const unsigned n=static_cast<unsigned>(g_queue.size());
+            if(ended&&!switched&&n>0){
+                bool advance=false;
+                if(repeat==ipc::Repeat::One){
+                    advance=true;
+                }else if(shuffle&&n>1){
+                    g_random^=static_cast<std::uint32_t>(mono_ns()&0xffffffffULL);
+                    if(!g_random)g_random=0x6d2b79f5u;
+                    g_random^=g_random<<13;g_random^=g_random>>17;g_random^=g_random<<5;
+                    const unsigned pick=g_random%(n-1);
+                    g_queue_position=pick>=g_queue_position?pick+1:pick;
+                    g_current_track=g_queue[g_queue_position];
+                    advance=true;
+                }else if(repeat==ipc::Repeat::All){
+                    g_queue_position=(g_queue_position+1)%n;
+                    g_current_track=g_queue[g_queue_position];
+                    advance=true;
+                }else if(g_queue_position+1<n){
+                    g_queue_position=g_queue_position+1;
+                    g_current_track=g_queue[g_queue_position];
+                    advance=true;
+                }
+                if(advance){
+                    track_generation=++g_track_generation;g_play_requested=true;pthread_cond_broadcast(&g_changed);
+                }
             }
             const bool restart=g_play_requested||switched;
             pthread_mutex_unlock(&g_mutex);
@@ -1490,6 +1643,31 @@ int queue_folder_tracks(const std::vector<LibraryTrack>& tracks,const char* id){
 ipc::Result apply_command(ipc::Operation op,const ipc::Request& payload){
         ipc::Result result{};
         pthread_mutex_lock(&g_mutex);
+#ifdef PLAYPOD_AIRPLAY
+        if(op==ipc::Operation::SetAirPlay){
+            if(payload.value>1)result.code=-2;
+            else if(bool(payload.value)!=ipc::air_enabled(g_status.airplay)){
+                if(payload.value){
+                    g_air_generation=++g_track_generation;
+                    g_play_requested=true;
+                    g_status.airplay=ipc::air_starting;
+                }else{
+                    if(g_air_generation==g_track_generation){
+                        ++g_track_generation;
+                        g_play_requested=false;
+                        clear_stream_status();
+                    }
+                    g_status.airplay=ipc::air_off;
+                }
+                g_paused=false;
+                ++g_status.status_revision;
+            }
+            std::snprintf(result.message,sizeof result.message,"AirPlay %s",payload.value?"requested":"off");
+        }else if(op==ipc::Operation::Seek&&ipc::air_enabled(g_status.airplay)){
+            result.code=-2;
+            std::snprintf(result.message,sizeof result.message,"Seek on the sending device");
+        }else
+#endif
         if (op==ipc::Operation::Play) {
             if (g_status.playback==ipc::Playback::Paused) g_paused=false;
             else if (g_status.playback==ipc::Playback::Stopped||g_status.playback==ipc::Playback::Error) {
@@ -1502,8 +1680,14 @@ ipc::Result apply_command(ipc::Operation op,const ipc::Request& payload){
             result.code=0; std::snprintf(result.message,sizeof result.message,"Playback state changed");
         } else if(op==ipc::Operation::Next||op==ipc::Operation::Previous){
             if(g_queue.empty())result.code=-3;
-            else {unsigned n=static_cast<unsigned>(g_queue.size());if(g_status.shuffle){g_random^=g_random<<13;g_random^=g_random>>17;g_random^=g_random<<5;g_queue_position=g_random%n;}
-                else if(op==ipc::Operation::Next)g_queue_position=(g_queue_position+1)%n;else g_queue_position=(g_queue_position+n-1)%n;
+            else {unsigned n=static_cast<unsigned>(g_queue.size());
+                if(g_status.shuffle&&n>1){
+                    g_random^=static_cast<std::uint32_t>(mono_ns()&0xffffffffULL);
+                    if(!g_random)g_random=0x6d2b79f5u;
+                    g_random^=g_random<<13;g_random^=g_random>>17;g_random^=g_random<<5;
+                    const unsigned pick=g_random%(n-1);
+                    g_queue_position=pick>=g_queue_position?pick+1:pick;
+                }else if(op==ipc::Operation::Next)g_queue_position=(g_queue_position+1)%n;else g_queue_position=(g_queue_position+n-1)%n;
                 g_current_track=g_queue[g_queue_position];
                 g_paused=false;g_play_requested=true;++g_track_generation;result.code=0;}
             std::snprintf(result.message,sizeof result.message,result.code?"No music tracks are available":"Track change accepted");
@@ -1553,6 +1737,28 @@ ipc::ShareSettings share_settings(){
     std::snprintf(out.message,sizeof out.message,"%s",g_share_message);
     pthread_mutex_unlock(&g_share_mutex);
     return out;
+}
+ipc::BandInfo request_band_info(const ipc::Request& request){
+    if(!request.query[0])return {};
+    char artist[sizeof g_band_request_artist]{};std::snprintf(artist,sizeof artist,"%.*s",79,request.query);
+    pthread_mutex_lock(&g_mutex);
+    if(artist[0]&&(std::strcmp(g_band_request_artist,artist)||
+       (request.value&&g_band_info.state==ipc::BandInfoState::Failed))){
+        std::snprintf(g_band_request_artist,sizeof g_band_request_artist,"%s",artist);
+        const std::uint32_t revision=g_band_info.revision+1;
+        g_band_info={};g_band_info.state=ipc::BandInfoState::Loading;g_band_info.revision=revision;
+        std::snprintf(g_band_info.artist,sizeof g_band_info.artist,"%s",artist);
+        g_band_pending=true;pthread_cond_broadcast(&g_changed);
+    }
+    ipc::BandInfo result=g_band_info;
+    if(result.state==ipc::BandInfoState::Ready){
+        result.total=static_cast<unsigned>(g_band_lines.size());
+        const unsigned last=result.total>13?result.total-13:0;
+        result.first=request.page<last?request.page:last;
+        for(unsigned i=0;i<13&&result.first+i<result.total;++i)
+            vintendo::music::art::copy_text(result.lines[i],sizeof result.lines[i],g_band_lines[result.first+i].c_str());
+    }
+    pthread_mutex_unlock(&g_mutex);return result;
 }
 bool write_config(const ShareConfig& c){
     char folder[sizeof g_config_path],temporary[sizeof g_config_path+8];
@@ -1635,7 +1841,8 @@ void handle_client(int fd) {
     vmt_diag(false,header.operation,header.request_id,stage,0,0,rx,tx,elapsed());
     if (op==ipc::Operation::Status) {
         ipc::Status snapshot{};
-        pthread_mutex_lock(&g_mutex); snapshot=g_status; pthread_mutex_unlock(&g_mutex);
+        pthread_mutex_lock(&g_mutex); snapshot=g_status;
+        pthread_mutex_unlock(&g_mutex);
         ipc::Header response{};response.kind=ipc::Kind::Response;response.operation=header.operation;
         response.request_id=header.request_id;response.payload_size=sizeof snapshot;
         stage=VmtStage::SendHeader;auto out=vmt_write_all(fd,&response,sizeof response);tx+=out.bytes;rc=out.rc;error=out.error;
@@ -1650,6 +1857,13 @@ void handle_client(int fd) {
         vmt_diag(!out.ok,header.operation,header.request_id,stage,rc,error,rx,tx,elapsed());
     } else if(op==ipc::Operation::GetShare||op==ipc::Operation::SaveShare){
         const ipc::ShareSettings reply=op==ipc::Operation::SaveShare?save_share(settings):share_settings();
+        ipc::Header response{};response.kind=ipc::Kind::Response;response.operation=header.operation;
+        response.request_id=header.request_id;response.payload_size=sizeof reply;
+        stage=VmtStage::SendHeader;auto out=vmt_write_all(fd,&response,sizeof response);tx+=out.bytes;rc=out.rc;error=out.error;
+        if(out.ok){stage=VmtStage::SendPayload;out=vmt_write_all(fd,&reply,sizeof reply);tx+=out.bytes;rc=out.rc;error=out.error;}
+        vmt_diag(!out.ok,header.operation,header.request_id,stage,rc,error,rx,tx,elapsed());
+    } else if(op==ipc::Operation::GetBandInfo){
+        const ipc::BandInfo reply=request_band_info(payload);
         ipc::Header response{};response.kind=ipc::Kind::Response;response.operation=header.operation;
         response.request_id=header.request_id;response.payload_size=sizeof reply;
         stage=VmtStage::SendHeader;auto out=vmt_write_all(fd,&response,sizeof response);tx+=out.bytes;rc=out.rc;error=out.error;
@@ -1789,8 +2003,16 @@ int open_listener(std::uint16_t port) {
     char line[160];std::snprintf(line,sizeof line,"Vintendo listener ready loopback port=%u socket_rc=%d bind_listen_rc=0",unsigned(port),fd);log_line(line);
     return fd;
 }
-int relay_client_frame(void*,std::uint8_t type,std::uint8_t,const std::uint8_t*,unsigned n) {
-    if(type=='S')return n==0;
+int relay_client_frame(void*,std::uint8_t type,std::uint8_t flags,const std::uint8_t*,unsigned n) {
+    if(type=='S'&&n==0){
+        if(flags&vintendo::music::relay::status_speaker_lost){
+            pthread_mutex_lock(&g_mutex);
+            g_paused=true;
+            pthread_cond_broadcast(&g_changed);
+            pthread_mutex_unlock(&g_mutex);
+        }
+        return 1;
+    }
     if(type=='T')return n==12;
     if(type=='A')return n==4;
     return 0;
@@ -1902,6 +2124,9 @@ int main(int argc,char** argv) {
     load_radio_compatible_config();
     g_status.playback=ipc::Playback::Stopped; g_status.source=g_share.enabled?ipc::Source::Smb:ipc::Source::None;
     g_status.independent_volume=100; g_status.sampled_at_ms=mono_ms();
+#ifdef PLAYPOD_AIRPLAY
+    g_status.airplay=ipc::air_off;
+#endif
     g_status.queue_count=0;g_status.library_count=0;
     std::signal(SIGINT,on_signal); std::signal(SIGTERM,on_signal);
     g_listener=open_listener(g_ipc_port);

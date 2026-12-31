@@ -210,6 +210,18 @@ public:
     bool share_settings(music::ipc::ShareSettings& out) const {
         lock(); out = share_; const bool ready = share_loaded_; unlock(); return ready;
     }
+    bool band_info(const char* artist,music::ipc::BandInfo& out,bool retry=false,unsigned first=0){
+        music::ipc::Request request{};
+        std::snprintf(request.query,sizeof request.query,"%.79s",artist?artist:"");
+        request.value=retry?1u:0u;request.page=first;
+        music::ipc::Header response{};
+        const int bytes=transact(music::ipc::Operation::GetBandInfo,request,&out,sizeof out,response);
+        if(bytes!=static_cast<int>(sizeof out)||static_cast<unsigned>(out.state)>static_cast<unsigned>(music::ipc::BandInfoState::Failed))return false;
+        out.artist[sizeof out.artist-1]=out.portrait[sizeof out.portrait-1]=0;
+        for(auto& row:out.lines)row[sizeof row-1]=0;
+        out.article_url[sizeof out.article_url-1]=0;
+        return true;
+    }
     bool share_off() const { lock(); const bool off = share_loaded_ && !share_.enabled; unlock(); return off; }
 
     void update(std::uint64_t now_ms) {
@@ -361,6 +373,7 @@ public:
         music::ipc::Operation operation{};
         music::ipc::Request payload{};
         if (!std::strcmp(command.control_id, "playback")) operation = command.checked ? music::ipc::Operation::Play : music::ipc::Operation::Pause;
+        else if (!std::strcmp(command.control_id, "airplay")) { operation = music::ipc::Operation::SetAirPlay; payload.value=command.checked?1:0; }
         else if (!std::strcmp(command.control_id, "next")) operation = music::ipc::Operation::Next;
         else if (!std::strcmp(command.control_id, "previous")) operation = music::ipc::Operation::Previous;
         else if (!std::strcmp(command.control_id, "shuffle")) { operation = music::ipc::Operation::SetShuffle; payload.value = command.checked ? 1 : 0; }
@@ -615,6 +628,8 @@ public:
             std::snprintf(out.status,sizeof out.status,"%s  ·  %s  ·  %llu:%02llu / %llu:%02llu",playback,source,
                 static_cast<unsigned long long>((s.position_ms/1000)/60),static_cast<unsigned long long>((s.position_ms/1000)%60),
                 static_cast<unsigned long long>((s.duration_ms/1000)/60),static_cast<unsigned long long>((s.duration_ms/1000)%60));
+            if(s.source==music::ipc::Source::Stream)
+                std::snprintf(out.status,sizeof out.status,"AirPlay  ·  %s",s.playback==music::ipc::Playback::Loading?"Waiting":playback);
             if(s.error[0])std::snprintf(out.status,sizeof out.status,"%s  ·  %s",playback,s.error);
         }else{
             std::snprintf(out.title,sizeof out.title,"Vintendo Music");
@@ -767,7 +782,11 @@ public:
             set(phone,ControlKind::Button,"phone","Phone");phone.enabled=true;
             auto& settings=out.controls[12];
             set(settings,ControlKind::Button,"settings","Settings");settings.enabled=true;
-            out.control_count=13;
+            auto& airplay=out.controls[13];
+            set(airplay,ControlKind::Button,"airplay-menu","AirPlay");airplay.enabled=true;
+            auto& band=out.controls[14];
+            set(band,ControlKind::Button,"band-info","Info");band.enabled=status_.artist[0]!=0;
+            out.control_count=15;
         }
         return true;
     }
@@ -791,7 +810,7 @@ private:
         std::snprintf(c.label, sizeof c.label, "%s", label);
     }
     static bool same(const music::ipc::Status& a, const music::ipc::Status& b) {
-        return a.playback == b.playback && a.source == b.source && a.repeat == b.repeat &&
+        return a.airplay == b.airplay && a.playback == b.playback && a.source == b.source && a.repeat == b.repeat &&
             a.shuffle == b.shuffle && a.independent_volume == b.independent_volume &&
             a.lyrics_state == b.lyrics_state &&
             a.queue_index == b.queue_index && a.queue_count == b.queue_count &&
